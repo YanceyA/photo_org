@@ -247,3 +247,33 @@ def test_expand_matches_real_planner_pairing(tmp_path: Path):
     assert sel[4]["why"] == "pair-of:1"
     sel = expand_selection(conn, {7: rows[7] | {"why": "file-id"}})
     assert sel[8]["why"] == "pair-of:7"
+
+
+def test_expand_pairs_in_non_ascii_folder(tmp_path: Path):
+    """SQLite's lower() is ASCII-only: a folder like 'Été 2019' must still pair, and a
+    same-stem file in a different folder must not be pulled in."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    folder = src / "Été 2019"
+    folder.mkdir()
+    for name in ("IMG_9.jpg", "IMG_9.cr2"):
+        (folder / name).write_bytes(name.encode())
+    (src / "a" / "IMG_9.cr2").write_bytes(b"other")
+    conn.execute(
+        "INSERT INTO files(id, source_path, content_hash, kind, ext, status, mtime, size) "
+        "VALUES (9, ?, ?, 'image', '.jpg', 'copied', 100.0, 4), "
+        "       (10, ?, ?, 'raw', '.cr2', 'copied', 100.0, 4), "
+        "       (11, ?, ?, 'raw', '.cr2', 'copied', 100.0, 4)",
+        (
+            str(folder / "IMG_9.jpg"),
+            "9" * 64,
+            str(folder / "IMG_9.cr2"),
+            "1" * 64,
+            str(src / "a" / "IMG_9.cr2"),
+            "2" * 64,
+        ),
+    )
+    conn.commit()
+    row = dict(conn.execute("SELECT * FROM files WHERE id=9").fetchone())
+    sel = expand_selection(conn, {9: row | {"why": "file-id"}})
+    assert sorted(sel) == [9, 10]
+    assert sel[10]["why"] == "pair-of:9"

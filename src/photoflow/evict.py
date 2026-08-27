@@ -79,20 +79,28 @@ def select_files(
 
 def _pair_partners(conn, row: dict) -> list:
     """Rows the planner would pair with `row`: same folder, same stem (case-insensitive),
-    kinds image+raw or image+video. LIKE is only a prefilter (`_`/`%` in paths are
-    wildcards); the exact match happens in Python."""
+    kinds image+raw or image+video.
+
+    LIKE is only a prefilter (`_`/`%` in paths are wildcards); the exact match happens in
+    Python. Do NOT wrap either side in SQL lower(): SQLite's lower() is ASCII-only while
+    Python's is Unicode, so a folder like 'Été 2019' would never match and the partner
+    would be silently dropped. LIKE is already ASCII-case-insensitive, and both halves of
+    a pair share the identical os.walk folder string, so non-ASCII chars match exactly.
+    """
     p = Path(row["source_path"])
     parent, stem = str(p.parent).lower(), p.stem.lower()
     cands = conn.execute(
         "SELECT * FROM files WHERE id<>? AND kind IN ('image','raw','video') "
-        "AND lower(source_path) LIKE ?",
-        (row["id"], f"{parent}%{stem}.%"),
+        "AND source_path LIKE ?",
+        (row["id"], f"{p.parent}%{p.stem}.%"),
     )
     out = []
     for c in cands:
         cp = Path(c["source_path"])
         if str(cp.parent).lower() != parent or cp.stem.lower() != stem:
             continue
+        # an image with both a .cr2 and a .mov sibling deliberately pulls both -
+        # over-inclusive is the right side to err on for eviction
         if {row["kind"], c["kind"]} in PAIR_KINDS:
             out.append(c)
     return out
