@@ -14,9 +14,13 @@ deliberate, opt-in exception to "sources are read-only" - moved into ``--move-so
 
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 from typing import NoReturn
+
+from photoflow.audit import log_action
+from photoflow.moves import free_path, warn_if_workdir_inside_out
 
 COMMIT_EVERY = 200
 PAIR_KINDS = ({"image", "raw"}, {"image", "video"})
@@ -136,5 +140,154 @@ def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
     return out
 
 
+def _move(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+
+
 def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
-    raise NotImplementedError  # Task 4
+    out_root = Path(args.out).expanduser().resolve()
+    evicted_root = workdir / "evicted"
+    warn_if_workdir_inside_out(evicted_root, out_root)
+    move_root = Path(args.move_sources).expanduser().resolve() if args.move_sources else None
+
+    selected = expand_selection(
+        conn, select_files(conn, args.person, args.file_id, args.only_alone)
+    )
+    if not selected:
+        print("no library files match - nothing to evict.")
+        return
+    print(f"{len(selected)} manifest row(s) selected:")
+
+    moved = marked = missing = failed = outside = 0
+    sources: list[dict] = []  # rows whose sources to list/move, in id order
+
+    for fid in sorted(selected):
+        r = selected[fid]
+        dest = Path(r["dest_path"]) if r["dest_path"] else None
+        tag = f"[{r['why']}]"
+
+        # 1. library file (+ provenance sidecar) -> workdir/evicted/<rel>
+        if dest is not None:
+            try:
+                rel = dest.resolve().relative_to(out_root)
+            except ValueError:
+                print(f"  not under --out, leaving alone: {dest}  {tag}")
+                outside += 1
+                continue
+            main_target = free_path(evicted_root / rel)
+            sidecar = dest.with_name(dest.name + ".xmp")
+            has_sidecar = sidecar.exists()
+            sidecar_target = (
+                free_path(main_target.with_name(main_target.name + ".xmp")) if has_sidecar else None
+            )
+            if args.dry_run:
+                if dest.exists():
+                    print(f"DRY  {dest}  ->  {main_target}  {tag}")
+                else:
+                    print(f"DRY  already gone: {dest}  {tag}")
+                if has_sidecar:
+                    print(f"DRY  {sidecar}  ->  {sidecar_target}")
+            else:
+                # Partial-row rule (see prune.py): attachment before anchor; the row is only
+                # updated once the main file actually moved or was already gone.
+                if has_sidecar:
+                    try:
+                        _move(sidecar, sidecar_target)
+                    except OSError as e:
+                        print(f"  error: {sidecar}: {e}")
+                        log_action(conn, log_fh, run_id, fid, "evict_error", str(e))
+                        failed += 1
+                        continue
+                    log_action(
+                        conn,
+                        log_fh,
+                        run_id,
+                        fid,
+                        "evicted_library",
+                        f"{sidecar} -> {sidecar_target}",
+                    )
+                if not dest.exists():
+                    print(f"  already gone: {dest}  {tag}")
+                    missing += 1
+                else:
+                    try:
+                        _move(dest, main_target)
+                    except OSError as e:
+                        print(f"  error: {dest}: {e}")
+                        log_action(conn, log_fh, run_id, fid, "evict_error", str(e))
+                        failed += 1
+                        continue
+                    log_action(
+                        conn, log_fh, run_id, fid, "evicted_library", f"{dest} -> {main_target}"
+                    )
+                    moved += 1
+        elif args.dry_run:
+            print(f"DRY  mark only (never copied): {r['source_path']}  {tag}")
+
+        # 2. the manifest row: durable skipped_manual, derived state cleared
+        if not args.dry_run:
+            conn.execute(
+                "UPDATE files SET status='skipped_manual', dest_path=NULL, role=NULL, "
+                "group_id=NULL, dupe_of=NULL WHERE id=?",
+                (fid,),
+            )
+            conn.execute("UPDATE faces SET ignored=1 WHERE file_id=? AND person_id IS NULL", (fid,))
+            log_action(conn, log_fh, run_id, fid, "evicted", r["why"])
+            marked += 1
+            if marked % COMMIT_EVERY == 0:
+                conn.commit()
+        sources.append(r)
+
+    # 3. sources: list for manual review, or (opt-in) move into --move-sources DIR
+    src_moved = src_listed = src_missing = 0
+    for r in sources:
+        sp = Path(r["source_path"])
+        if move_root is None:
+            if args.dry_run:
+                print(f"DRY  list source: {sp}")
+            src_listed += 1
+            continue
+        rel = Path(r["rel_path"]) if r.get("rel_path") else Path(sp.name)
+        target = free_path(move_root / rel)
+        if not sp.exists():
+            print(f"  source already gone: {sp}")
+            src_missing += 1
+            continue
+        if args.dry_run:
+            print(f"DRY  {sp}  ->  {target}")
+            src_moved += 1
+            continue
+        try:
+            _move(sp, target)
+        except OSError as e:
+            print(f"  error: {sp}: {e}")
+            log_action(conn, log_fh, run_id, r["id"], "evict_error", str(e))
+            failed += 1
+            continue
+        conn.execute("UPDATE files SET source_path=? WHERE id=?", (str(target), r["id"]))
+        log_action(conn, log_fh, run_id, r["id"], "evicted_source", f"{sp} -> {target}")
+        r["source_path"] = str(target)
+        src_moved += 1
+
+    if not args.dry_run:
+        conn.commit()
+        if sources:
+            with open(workdir / "evicted_sources.txt", "a", encoding="utf-8") as fh:
+                for r in sources:
+                    fh.write(r["source_path"] + "\n")
+
+    verb = "would evict" if args.dry_run else "evicted"
+    n = len(sources)
+    print(
+        f"{verb} {n} row(s): {moved} library file(s) moved, {missing} already gone, "
+        f"{n - moved - missing} marked only (never copied); {failed} failed, "
+        f"{outside} outside --out."
+    )
+    if move_root is not None:
+        print(f"sources: {src_moved} moved into {move_root}, {src_missing} already gone.")
+    else:
+        print(f"sources: {src_listed} listed in {workdir / 'evicted_sources.txt'} (not touched).")
+    if not args.dry_run and moved:
+        print(f"library files moved into {evicted_root} (nothing was deleted).")
+        print("Immich will see these as removed assets; rescan the external library.")

@@ -277,3 +277,72 @@ def test_expand_pairs_in_non_ascii_folder(tmp_path: Path):
     sel = expand_selection(conn, {9: row | {"why": "file-id"}})
     assert sorted(sel) == [9, 10]
     assert sel[10]["why"] == "pair-of:9"
+
+
+# ---- command -------------------------------------------------------------------
+
+ALICE_SOURCES = ("a/IMG_1.jpg", "b/IMG_1 copy.jpg", "a/IMG_3.jpg", "a/IMG_1.cr2")
+
+
+def test_evict_moves_library_files_and_marks_rows(tmp_path: Path):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _run(conn, work, lib, person=["Alice"])
+
+    ev = work / "evicted" / "2020" / "01"
+    for fid in (1, 3, 4):
+        assert not dests[fid].exists()
+        assert (ev / dests[fid].name).read_bytes() == b"lib" + str(fid).encode()
+    assert (ev / (dests[4].name + ".xmp")).exists()  # RAW provenance sidecar came too
+    assert not dests[4].with_name(dests[4].name + ".xmp").exists()
+    assert dests[5].exists()  # Bob-only photo untouched
+
+    rows = {r["id"]: r for r in conn.execute("SELECT * FROM files")}
+    for fid in (1, 2, 3, 4):
+        assert rows[fid]["status"] == "skipped_manual", fid
+        assert rows[fid]["dest_path"] is None
+        assert rows[fid]["role"] is None and rows[fid]["group_id"] is None
+    assert rows[5]["status"] == "copied"
+
+    # sources are NOT touched without --move-sources ...
+    assert all((src / r).exists() for r in ALICE_SOURCES)
+    # ... but they are listed for manual review (twins + pairs included)
+    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert sorted(listed) == sorted(str(src / r) for r in ALICE_SOURCES)
+
+    # the unassigned stranger face on file 1 will never resurface in review/assign
+    faces = conn.execute("SELECT person_id, ignored FROM faces WHERE file_id=1").fetchall()
+    assert {(f["person_id"], f["ignored"]) for f in faces} == {(1, 0), (None, 1)}
+
+    actions = [r["action"] for r in conn.execute("SELECT action FROM actions")]
+    assert actions.count("evicted") == 4  # one per marked row (1,2,3,4)
+    assert actions.count("evicted_library") == 4  # 3 mains + 1 sidecar
+
+
+def test_evict_dry_run_changes_nothing(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _run(conn, work, lib, person=["Alice"], dry_run=True)
+    assert all(d.exists() for d in dests.values())
+    assert not (work / "evicted").exists()
+    assert not (work / "evicted_sources.txt").exists()
+    statuses = {r[0] for r in conn.execute("SELECT status FROM files WHERE id IN (1,3,4)")}
+    assert statuses == {"copied"}
+    out = capsys.readouterr().out
+    assert "DRY" in out and "twin-of:1" in out and "pair-of:1" in out
+
+
+def test_evict_leaves_rows_alone_when_library_file_is_outside_out(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    conn.execute("UPDATE files SET dest_path=? WHERE id=3", (str(tmp_path / "elsewhere.jpg"),))
+    conn.commit()
+    _run(conn, work, lib, person=["Alice"])
+    assert conn.execute("SELECT status FROM files WHERE id=3").fetchone()[0] == "copied"
+    assert "not under --out" in capsys.readouterr().out
+
+
+def test_evict_marks_row_whose_library_file_is_already_gone(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    dests[3].unlink()
+    _run(conn, work, lib, person=["Alice"])
+    row = conn.execute("SELECT status, dest_path FROM files WHERE id=3").fetchone()
+    assert (row["status"], row["dest_path"]) == ("skipped_manual", None)
+    assert "already gone" in capsys.readouterr().out
