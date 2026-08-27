@@ -1,0 +1,25 @@
+"""Shared move helpers used by prune-sidecars and evict."""
+
+from pathlib import Path
+
+from photoflow.moves import free_path, warn_if_workdir_inside_out
+
+
+def test_free_path_returns_path_when_nothing_is_there(tmp_path: Path):
+    p = tmp_path / "a" / "b.jpg"
+    assert free_path(p) == p
+
+
+def test_free_path_suffixes_until_free(tmp_path: Path):
+    p = tmp_path / "b.jpg"
+    p.write_bytes(b"x")
+    (tmp_path / "b_1.jpg").write_bytes(b"x")
+    assert free_path(p) == tmp_path / "b_2.jpg"
+
+
+def test_warn_if_workdir_inside_out(tmp_path: Path, capsys):
+    out = tmp_path / "lib"
+    warn_if_workdir_inside_out(out / "photoflow_work" / "pruned", out)
+    assert "WARNING" in capsys.readouterr().out
+    warn_if_workdir_inside_out(tmp_path / "work" / "pruned", out)
+    assert capsys.readouterr().out == ""

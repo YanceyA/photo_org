@@ -12,34 +12,15 @@ import shutil
 from pathlib import Path
 
 from photoflow.audit import log_action
+from photoflow.moves import free_path, warn_if_workdir_inside_out
 
 COMMIT_EVERY = 200
-
-
-def _free_path(p: Path) -> Path:
-    """Never overwrite something already sitting in the pruned tree."""
-    if not p.exists():
-        return p
-    for n in range(1, 1000):
-        cand = p.with_name(f"{p.stem}_{n}{p.suffix}")
-        if not cand.exists():
-            return cand
-    raise OSError(f"no free name for {p}")
 
 
 def cmd_prune_sidecars(conn, workdir, run_id, log_fh, args, cfg):
     out_root = Path(args.out).expanduser().resolve()
     pruned_root = workdir / "pruned"
-    try:
-        pruned_root.resolve().relative_to(out_root)
-    except ValueError:
-        pass
-    else:
-        print(
-            f"WARNING: --workdir is inside --out, so pruned files stay under the "
-            f"library root ({pruned_root}); Immich/backups will still see them. "
-            f"Consider a workdir outside the library."
-        )
+    warn_if_workdir_inside_out(pruned_root, out_root)
 
     rows = conn.execute(
         "SELECT id, dest_path FROM files "
@@ -62,11 +43,11 @@ def cmd_prune_sidecars(conn, workdir, run_id, log_fh, args, cfg):
         # Rename the main file first (collision-safe), then derive the .xmp target
         # from ITS final name, so a renamed main file never gets separated from its
         # provenance sidecar inside pruned/.
-        main_target = _free_path(pruned_root / rel)
+        main_target = free_path(pruned_root / rel)
         sidecar = dest.with_name(dest.name + ".xmp")  # the provenance .xmp apply wrote
         has_sidecar = sidecar.exists()
         sidecar_target = (
-            _free_path(main_target.with_name(main_target.name + ".xmp")) if has_sidecar else None
+            free_path(main_target.with_name(main_target.name + ".xmp")) if has_sidecar else None
         )
 
         if args.dry_run:
