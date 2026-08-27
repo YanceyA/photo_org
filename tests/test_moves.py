@@ -31,3 +31,15 @@ def test_free_path_gives_up_after_999_collisions(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(Path, "exists", lambda self: True)
     with pytest.raises(OSError):
         free_path(tmp_path / "b.jpg")
+
+
+def test_warn_if_inside_names_the_offender_and_the_root(tmp_path: Path, capsys):
+    from photoflow.moves import warn_if_inside
+
+    src_root = tmp_path / "src"
+    assert warn_if_inside(src_root / "to_delete", src_root, "--move-sources", "a source root")
+    out = capsys.readouterr().out
+    assert out.startswith("WARNING: --move-sources is inside a source root")
+    assert str(src_root) in out
+    assert not warn_if_inside(tmp_path / "elsewhere", src_root, "--move-sources", "a source root")
+    assert capsys.readouterr().out == ""

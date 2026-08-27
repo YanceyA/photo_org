@@ -16,15 +16,21 @@ def free_path(p: Path) -> Path:
     raise OSError(f"no free name for {p}")
 
 
-def warn_if_workdir_inside_out(target_root: Path, out_root: Path) -> None:
-    """Moved-out files that still sit under the library root are still visible to
-    Immich/backups - say so."""
+def warn_if_inside(target_root: Path, root: Path, what: str, where: str) -> bool:
+    """Files moved to `target_root` that still sit under `root` are still visible to whatever
+    watches `root` (Immich, backups, the next `scan`) - say so. Returns True if it warned."""
     try:
-        target_root.resolve().relative_to(out_root.resolve())
+        target_root.resolve().relative_to(root.resolve())
     except ValueError:
-        return
+        return False
     print(
-        f"WARNING: --workdir is inside --out, so moved files stay under the "
-        f"library root ({target_root}); Immich/backups will still see them. "
-        f"Consider a workdir outside the library."
+        f"WARNING: {what} is inside {where} ({root}), so files moved to {target_root} "
+        f"stay under it; Immich/backups/scans will still see them. "
+        f"Consider a {what.lstrip('-')} outside it."
     )
+    return True
+
+
+def warn_if_workdir_inside_out(target_root: Path, out_root: Path) -> None:
+    """The prune-sidecars / evict case: workdir/<pruned|evicted> under the library root."""
+    warn_if_inside(target_root, out_root, "--workdir", "--out")
