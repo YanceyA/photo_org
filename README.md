@@ -132,8 +132,8 @@ photoflow prune-sidecars --out "D:/Photos-Organized"  # evict copied .thm/.aae/.
 date for it; `prune-sidecars` moves already-copied sidecars into
 `photoflow_work/pruned/` — neither ever deletes anything.
 
-**Immich note.** Both commands change paths, so an Immich external library sees
-removals and additions: rescan the library afterwards. Routine `apply` /
+**Immich note.** These commands (and `evict`, below) change paths, so an Immich
+external library sees removals and additions: rescan the library afterwards. Routine `apply` /
 `enrich apply` runs no longer churn Immich — exiftool is called with `-P`, so the
 library file's mtime keeps matching its source and unchanged files are not
 re-indexed or re-uploaded by mtime-based backups.
@@ -391,10 +391,49 @@ on the next `scan`, so an interrupted scan cannot silently drop files. Metadata
 reads are manifest-driven for the same reason. Nothing is re-hashed just because you
 re-ran the command.
 
+## Evicting people (remove someone's photos from the library)
+
+Once a person is named and `enrich apply` has run, their face assignments are durable,
+so they double as a removal handle:
+
+```
+photoflow evict --out "D:/Photos-Organized" --person "Some Person" --dry-run
+photoflow evict --out "D:/Photos-Organized" --person "Some Person"
+photoflow evict --out "D:/Photos-Organized" --person "Some Person" --move-sources "D:/to_delete"
+```
+
+- Library files (and their provenance `.xmp`) move to
+  `photoflow_work/evicted/<YYYY/MM/...>`. Nothing is deleted.
+- The manifest rows become `skipped_manual`, which `plan`, `apply` and `scan` all leave
+  alone. Byte-identical twins and the RAW/MOV half of a pair (same folder, same stem —
+  the rule `plan` itself uses) come along automatically; otherwise `plan` would promote
+  the twin to keeper and the next `apply` would copy the photo straight back in.
+- `--only-alone` skips group shots that also contain a *named* person outside the
+  selection (with two `--person` names, a photo of both is still evicted).
+- `--file-id N` evicts a specific row (ids are in `faces.csv` / `decisions.csv`);
+  combine with `--person` freely.
+- Sources are listed in `photoflow_work/evicted_sources.txt` for you to delete by hand.
+  `--move-sources DIR` instead moves them into `DIR` (folder structure preserved,
+  existing files never overwritten — a collision gets a `_1` suffix, which can split a
+  RAW+JPEG pair's names inside `DIR`). This is the **one deliberate exception** to
+  "sources are read-only": it is opt-in, never deletes, and updates the manifest's
+  `source_path` so a later `scan` of `DIR` re-recognises the rows instead of
+  re-importing them.
+- Re-running is safe: files already in `evicted/` or `DIR` are not moved again, rows
+  already evicted are not re-logged, and `evicted_sources.txt` only gains new lines.
+  `--person` only selects rows still in the library, so to collect the sources of
+  already-evicted rows later, name them: `--file-id N --move-sources DIR`.
+- Coverage is only as good as the face scan: run `enrich assign`, confirm the person's
+  cluster, and read the `--dry-run` list before running for real. Re-run `evict` after
+  later `assign` rounds pick up more of that person.
+- Immich: rescan the external library afterwards.
+
 ## Safety model
 
 - Sources: read-only by design; nothing in the code writes to source paths
-  except the read for hashing/metadata.
+  except the read for hashing/metadata. The one opt-in exception is
+  `evict --move-sources DIR`, which relocates (never deletes) the sources you asked
+  to evict into a folder you chose.
 - `apply --dry-run` prints the full copy plan without touching anything.
 - `decisions.csv` blanks = held, not deleted. Nothing is ever deleted —
   "skip" just means "not copied into the organized library."

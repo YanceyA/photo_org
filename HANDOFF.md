@@ -27,7 +27,10 @@ Pipeline stages map to CLI subcommands: `scan → plan → review → apply → 
    Library mtime equals source mtime: `copy2` preserves it and every exiftool write
    (`embed_args`, `merge_metadata`, `enrich apply`) passes `-P` so
    `-overwrite_original` cannot reset it. Moves *inside* the library (`refile`,
-   `prune-sidecars`) are the only file relocations, and they never touch sources.
+   `prune-sidecars`, `evict`) are the only file relocations, and they never touch
+   sources. Sole exception: `evict --move-sources DIR` relocates (never deletes) a
+   selected file's source into a user-chosen folder, and only when that flag is
+   passed explicitly.
 2. **Near-dupes are never auto-deleted.** Perceptual-hash matches only ever
    *flag* for manual review. Only exact content-hash matches are auto-skipped.
 3. **Manual decisions are durable.** `skipped_manual` status survives re-plans;
