@@ -118,8 +118,9 @@ def main():
         default=[],
         type=int,
         metavar="ID",
-        help="evict this manifest row (repeatable; ids are in faces.csv / decisions.csv); "
-        "also the way to retry source collection for an already-evicted row",
+        help="evict this manifest row (repeatable; evict prints ids as #N and records them "
+        "in evicted_sources.txt); also the way to retry source collection for an "
+        "already-evicted row",
     )
     p.add_argument(
         "--only-alone",

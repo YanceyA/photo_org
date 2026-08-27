@@ -405,15 +405,17 @@ photoflow evict --out "D:/Photos-Organized" --person "Some Person" --move-source
 - Library files (and their provenance `.xmp`) move to
   `photoflow_work/evicted/<YYYY/MM/...>`. Nothing is deleted.
 - The manifest rows become `skipped_manual`, which `plan`, `apply` and `scan` all leave
-  alone. Byte-identical twins and the RAW/MOV half of a pair (same folder, same stem —
+  alone — unless the evicted *source* file's size/mtime changes (e.g. you edit it in
+  place), which `scan` treats as a new file and `plan` would keep again; so leave evicted
+  sources untouched, or move them out with `--move-sources`. Byte-identical twins and the RAW/MOV half of a pair (same folder, same stem —
   the rule `plan` itself uses) come along automatically; otherwise `plan` would promote
   the twin to keeper and the next `apply` would copy the photo straight back in.
 - `--only-alone` skips group shots that also contain a *named* person outside the
   selection (with two `--person` names, a photo of both is still evicted).
-- `--file-id N` evicts a specific row (ids are in `faces.csv` / `decisions.csv`);
-  combine with `--person` freely.
-- Sources are listed in `photoflow_work/evicted_sources.txt` for you to delete by hand.
-  `--move-sources DIR` instead moves them into `DIR` (folder structure preserved,
+- `--file-id N` evicts a specific row; `evict` prints each row's id as `#N` (also in
+  `--dry-run`) and records it in `evicted_sources.txt`. Combine with `--person` freely.
+- Sources are listed in `photoflow_work/evicted_sources.txt` (one `<id><TAB><path>` line
+  per file) for you to delete by hand. `--move-sources DIR` instead moves them into `DIR` (folder structure preserved,
   existing files never overwritten — a collision gets a `_1` suffix, which can split a
   RAW+JPEG pair's names inside `DIR`). This is the **one deliberate exception** to
   "sources are read-only": it is opt-in, never deletes, and updates the manifest's
@@ -425,7 +427,9 @@ photoflow evict --out "D:/Photos-Organized" --person "Some Person" --move-source
   already-evicted rows later, name them: `--file-id N --move-sources DIR`.
 - Coverage is only as good as the face scan: run `enrich assign`, confirm the person's
   cluster, and read the `--dry-run` list before running for real. Re-run `evict` after
-  later `assign` rounds pick up more of that person.
+  later `assign` rounds pick up more of that person. Only photos already *in the library*
+  are candidates (`enrich scan` only sees copied files), so a held or near-dupe photo of
+  the person that was never copied can still arrive via a later `apply` decision.
 - Immich: rescan the external library afterwards.
 
 ## Safety model
