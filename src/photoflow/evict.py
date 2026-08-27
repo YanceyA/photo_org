@@ -141,15 +141,6 @@ def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
     return out
 
 
-def _was_evicted(conn, fid: int) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM actions WHERE file_id=? AND action='evicted' LIMIT 1", (fid,)
-        ).fetchone()
-        is not None
-    )
-
-
 def _move(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
@@ -250,7 +241,10 @@ def _relocate_source(conn, log_fh, run_id, r: dict, move_root: Path, dry_run: bo
         print(f"  source already gone: {sp}")
         return "missing"
     rel = Path(r["rel_path"]) if r.get("rel_path") else Path(sp.name)
-    if rel.is_absolute():  # hand-edited manifest: never let the target escape DIR
+    # hand-edited manifest: never let the target escape DIR. `anchor` catches absolute,
+    # rooted-without-drive (`/x`, not is_absolute() on Windows) and drive-relative (`C:x`)
+    # forms; `..` parts catch traversal.
+    if rel.anchor or ".." in rel.parts:
         rel = Path(sp.name)
     target = _free_source_path(conn, move_root / rel)
     if dry_run:
@@ -287,6 +281,10 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         for sr in sorted({r["source_root"] for r in selected.values() if r.get("source_root")}):
             warn_if_inside(move_root, Path(sr), "--move-sources", "a source root")
 
+    # actions has no file_id index; one scan up front instead of one per already-evicted row
+    evicted_ids = {
+        r[0] for r in conn.execute("SELECT DISTINCT file_id FROM actions WHERE action='evicted'")
+    }
     lib = {"moved": 0, "missing": 0, "failed": 0, "outside": 0}
     marked = already = 0
     sources: list[dict] = []  # rows whose sources to list/move, in id order
@@ -301,7 +299,7 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         # still flow into phase 3 so a retry with --move-sources can collect them. A twin the
         # owner skipped on the review page is also skipped_manual without a dest, but has no
         # 'evicted' action yet - it must still be marked and listed like any other twin.
-        if r["status"] == "skipped_manual" and dest is None and _was_evicted(conn, fid):
+        if r["status"] == "skipped_manual" and dest is None and fid in evicted_ids:
             print(f"  already evicted: {r['source_path']}  {tag}")
             already += 1
             sources.append(r)

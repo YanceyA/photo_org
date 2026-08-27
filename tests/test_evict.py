@@ -589,16 +589,27 @@ def test_twin_skipped_in_review_is_still_marked_and_listed(tmp_path: Path):
     assert n == 1
 
 
-def test_move_sources_falls_back_to_basename_when_rel_path_is_absolute(tmp_path: Path):
-    """A hand-edited absolute rel_path must not let the target escape DIR."""
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        lambda tmp: str(tmp / "elsewhere" / "IMG_3.jpg"),  # absolute
+        lambda tmp: "../../escape/IMG_3.jpg",  # parent traversal
+        lambda tmp: "/rooted/IMG_3.jpg",  # rooted, no drive (is_absolute() is False on Windows)
+    ],
+    ids=["absolute", "dotdot", "rooted"],
+)
+def test_move_sources_falls_back_to_basename_when_rel_path_would_escape(tmp_path: Path, rel_path):
+    """A hand-edited rel_path must never let the target escape DIR."""
     conn, work, lib, src, dests = _fixture(tmp_path)
-    escape = tmp_path / "elsewhere" / "IMG_3.jpg"
-    conn.execute("UPDATE files SET rel_path=? WHERE id=3", (str(escape),))
+    conn.execute("UPDATE files SET rel_path=? WHERE id=3", (rel_path(tmp_path),))
     conn.commit()
     collect = tmp_path / "to_delete"
+    before = {p for p in tmp_path.rglob("*") if p.is_file()}
     _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
     assert (collect / "IMG_3.jpg").read_bytes() == b"src3"
-    assert not escape.exists()
+    new_files = {p for p in tmp_path.rglob("*") if p.is_file()} - before
+    assert all(collect in p.parents or work in p.parents for p in new_files), new_files
+    assert not (tmp_path / "elsewhere").exists() and not (tmp_path / "escape").exists()
 
 
 # ---- CLI -----------------------------------------------------------------------
