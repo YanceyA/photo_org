@@ -35,6 +35,10 @@ def _fixture(tmp_path: Path):
     3   src/a/IMG_3.jpg  (lib)     H3    copied        keep           -      Alice, Bob
     4   src/a/IMG_1.cr2  (lib+xmp) H4    copied        raw_jpeg_pair  7      -   (RAW partner of 1)
     5   src/a/IMG_5.jpg  (lib)     H5    copied        keep           -      Bob
+
+    role/group values are illustrative hand-written state, NOT what the planner would
+    assign (it keeps an exact-dupe gid on the JPEG and gives the RAW a fresh pair gid);
+    expansion pairs by folder+stem and never consults them.
     """
     work, lib, src = tmp_path / "work", tmp_path / "lib", tmp_path / "src"
     conn = open_db(work)
@@ -161,12 +165,19 @@ def test_select_by_file_id_and_person_union(tmp_path: Path):
     assert sel[5]["why"] == "file-id"
 
 
-def test_select_unknown_person_fails_with_suggestions(tmp_path: Path, capsys):
+def test_select_unknown_person_fails_with_suggestions(tmp_path: Path):
     conn, *_ = _fixture(tmp_path)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as ei:
         select_files(conn, ["alice"], [], only_alone=False)
-    out = capsys.readouterr().out
-    assert "Alice" in out  # near-miss suggestion (case-insensitive match)
+    # sys.exit("message") - the message is the exit payload (printed to stderr by Python)
+    assert "Alice" in str(ei.value)  # near-miss suggestion (case-insensitive match)
+
+
+def test_select_empty_person_name_fails(tmp_path: Path):
+    conn, *_ = _fixture(tmp_path)
+    with pytest.raises(SystemExit) as ei:
+        select_files(conn, [""], [], only_alone=False)
+    assert "empty person name" in str(ei.value)
 
 
 def test_select_unknown_file_id_fails(tmp_path: Path):
@@ -204,3 +215,35 @@ def test_expand_reaches_a_fixpoint_through_pairs(tmp_path: Path):
     sel = expand_selection(conn, select_files(conn, ["Alice"], [], only_alone=False))
     assert sorted(sel) == [1, 2, 3, 4, 6]
     assert sel[6]["why"] == "twin-of:4"
+
+
+def test_expand_matches_real_planner_pairing(tmp_path: Path):
+    """Run the real `plan` over seeded rows: the JPEG keeps its exact-dupe gid while the
+    RAW gets a fresh pair gid, and the Live-Photo image keeps role='keep'. Expansion must
+    still find the RAW and the MOV."""
+    from photoflow.planner import cmd_plan
+
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    (src / "a" / "IMG_7.jpg").write_bytes(b"src7")
+    (src / "a" / "IMG_7.mov").write_bytes(b"src8")
+    conn.execute(
+        "INSERT INTO files(id, source_path, content_hash, kind, ext, status, mtime, size) "
+        "VALUES (7, ?, ?, 'image', '.jpg', 'scanned', 100.0, 4), "
+        "       (8, ?, ?, 'video', '.mov', 'scanned', 100.0, 4)",
+        (str(src / "a" / "IMG_7.jpg"), "7" * 64, str(src / "a" / "IMG_7.mov"), "8" * 64),
+    )
+    conn.execute("UPDATE files SET role=NULL, group_id=NULL, dupe_of=NULL")
+    conn.commit()
+    run_id = new_run(conn, "plan", {})
+    (work / "logs").mkdir(exist_ok=True)
+    with open(work / "logs" / f"plan_{run_id}.jsonl", "a", encoding="utf-8") as fh:
+        cmd_plan(conn, work, run_id, fh, Args(lib), Config())
+
+    rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM files")}
+    assert rows[1]["group_id"] != rows[4]["group_id"]  # the state that broke group_id pairing
+    assert rows[7]["role"] == "keep" and rows[8]["role"] == "live_pair"
+
+    sel = expand_selection(conn, {1: rows[1] | {"why": "person:Alice"}})
+    assert sel[4]["why"] == "pair-of:1"
+    sel = expand_selection(conn, {7: rows[7] | {"why": "file-id"}})
+    assert sel[8]["why"] == "pair-of:7"

@@ -3,8 +3,8 @@
 Selection: ``--person NAME`` (files with a face assigned to that person - i.e. after
 ``enrich apply`` baked the name into ``faces.person_id``) and/or ``--file-id N``.
 Expansion: byte-identical twins (same ``content_hash``) and RAW+JPEG / Live Photo pair
-partners (same ``group_id`` with a pair role) come along, otherwise ``plan`` would promote
-a twin to keeper and ``apply`` would copy the photo straight back in.
+partners (the planner's own key: same folder + same stem) come along, otherwise ``plan``
+would promote a twin to keeper and ``apply`` would copy the photo straight back in.
 Effect: the library file (+ its provenance ``.xmp``) moves to ``workdir/evicted/<rel>``;
 every selected row becomes ``status='skipped_manual'`` (durable - plan/apply/scan all leave
 it alone) with ``dest_path`` cleared; unassigned faces on those files are marked ignored.
@@ -15,14 +15,15 @@ deliberate, opt-in exception to "sources are read-only" - moved into ``--move-so
 from __future__ import annotations
 
 import sys
+from pathlib import Path
+from typing import NoReturn
 
 COMMIT_EVERY = 200
-PAIR_ROLES = ("raw_jpeg_pair", "live_pair")
+PAIR_KINDS = ({"image", "raw"}, {"image", "video"})
 
 
-def _fail(msg: str) -> None:
-    print(f"evict: {msg}")
-    sys.exit(1)
+def _fail(msg: str) -> NoReturn:
+    sys.exit(f"evict: {msg}")
 
 
 def _resolve_persons(conn, names: list[str]) -> dict[str, int]:
@@ -30,6 +31,8 @@ def _resolve_persons(conn, names: list[str]) -> dict[str, int]:
     all_names = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM persons")}
     out: dict[str, int] = {}
     for name in names:
+        if not name.strip():
+            _fail("empty person name")
         if name in all_names:
             out[name] = all_names[name]
             continue
@@ -59,6 +62,9 @@ def select_files(
             sql += f""" AND NOT EXISTS (SELECT 1 FROM faces o WHERE o.file_id = f.id
                         AND o.person_id IS NOT NULL AND o.person_id NOT IN ({marks}))"""
             params += pids
+        sql += (
+            " ORDER BY f.id, p.name"  # deterministic 'why' when two selected persons share a file
+        )
         for r in conn.execute(sql, params):
             d = dict(r)
             person = d.pop("person")
@@ -71,13 +77,35 @@ def select_files(
     return selected
 
 
+def _pair_partners(conn, row: dict) -> list:
+    """Rows the planner would pair with `row`: same folder, same stem (case-insensitive),
+    kinds image+raw or image+video. LIKE is only a prefilter (`_`/`%` in paths are
+    wildcards); the exact match happens in Python."""
+    p = Path(row["source_path"])
+    parent, stem = str(p.parent).lower(), p.stem.lower()
+    cands = conn.execute(
+        "SELECT * FROM files WHERE id<>? AND kind IN ('image','raw','video') "
+        "AND lower(source_path) LIKE ?",
+        (row["id"], f"{parent}%{stem}.%"),
+    )
+    out = []
+    for c in cands:
+        cp = Path(c["source_path"])
+        if str(cp.parent).lower() != parent or cp.stem.lower() != stem:
+            continue
+        if {row["kind"], c["kind"]} in PAIR_KINDS:
+            out.append(c)
+    return out
+
+
 def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
     """Add byte-identical twins and pair partners, iterating to a fixpoint.
 
     Twins: same content_hash, any status. Without this `plan` (which skips
     skipped_manual rows) picks the twin as keeper and `apply` copies it back.
-    Pairs: same group_id and both rows carry a pair role - the RAW/MOV half of
-    a photo never gets faces, so it would otherwise be left behind.
+    Pairs: the planner's own key - same folder, same stem, image+raw or image+video
+    (see _pair_partners). The RAW/MOV half never gets faces, so it would otherwise
+    be left behind.
     """
     out = dict(selected)
     frontier = list(out)
@@ -92,14 +120,10 @@ def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
                     if t["id"] not in out:
                         out[t["id"]] = dict(t) | {"why": f"twin-of:{fid}"}
                         nxt.append(t["id"])
-            if r.get("group_id") is not None and r.get("role") in PAIR_ROLES:
-                for p in conn.execute(
-                    "SELECT * FROM files WHERE group_id=? AND id<>? AND role IN (?,?)",
-                    (r["group_id"], fid, *PAIR_ROLES),
-                ):
-                    if p["id"] not in out:
-                        out[p["id"]] = dict(p) | {"why": f"pair-of:{fid}"}
-                        nxt.append(p["id"])
+            for p in _pair_partners(conn, r):
+                if p["id"] not in out:
+                    out[p["id"]] = dict(p) | {"why": f"pair-of:{fid}"}
+                    nxt.append(p["id"])
         frontier = nxt
     return out
 
