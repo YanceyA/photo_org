@@ -9,7 +9,7 @@ import pytest
 
 from photoflow.config import Config
 from photoflow.db import new_run, open_db
-from photoflow.evict import cmd_evict, select_files
+from photoflow.evict import cmd_evict, expand_selection, select_files
 
 H1, H3, H4, H5 = "a" * 64, "c" * 64, "d" * 64, "e" * 64
 
@@ -179,3 +179,28 @@ def test_select_requires_a_selector(tmp_path: Path):
     conn, *_ = _fixture(tmp_path)
     with pytest.raises(SystemExit):
         select_files(conn, [], [], only_alone=False)
+
+
+# ---- expansion -----------------------------------------------------------------
+
+
+def test_expand_adds_exact_twins_and_pair_partners(tmp_path: Path):
+    conn, *_ = _fixture(tmp_path)
+    sel = expand_selection(conn, select_files(conn, ["Alice"], [], only_alone=False))
+    assert sorted(sel) == [1, 2, 3, 4]
+    assert sel[2]["why"] == "twin-of:1"
+    assert sel[4]["why"] == "pair-of:1"
+
+
+def test_expand_reaches_a_fixpoint_through_pairs(tmp_path: Path):
+    """A twin of the RAW partner must come too (else plan would promote it to keeper)."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    conn.execute(
+        "INSERT INTO files(id, source_path, content_hash, kind, ext, status, role, mtime, size) "
+        "VALUES (6, ?, ?, 'raw', '.cr2', 'skipped_dupe', 'exact_dupe', 300.0, 4)",
+        (str(src / "b" / "IMG_1.cr2"), H4),
+    )
+    conn.commit()
+    sel = expand_selection(conn, select_files(conn, ["Alice"], [], only_alone=False))
+    assert sorted(sel) == [1, 2, 3, 4, 6]
+    assert sel[6]["why"] == "twin-of:4"

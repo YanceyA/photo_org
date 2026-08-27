@@ -72,7 +72,36 @@ def select_files(
 
 
 def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
-    return selected  # Task 3
+    """Add byte-identical twins and pair partners, iterating to a fixpoint.
+
+    Twins: same content_hash, any status. Without this `plan` (which skips
+    skipped_manual rows) picks the twin as keeper and `apply` copies it back.
+    Pairs: same group_id and both rows carry a pair role - the RAW/MOV half of
+    a photo never gets faces, so it would otherwise be left behind.
+    """
+    out = dict(selected)
+    frontier = list(out)
+    while frontier:
+        nxt: list[int] = []
+        for fid in frontier:
+            r = out[fid]
+            if r.get("content_hash"):
+                for t in conn.execute(
+                    "SELECT * FROM files WHERE content_hash=? AND id<>?", (r["content_hash"], fid)
+                ):
+                    if t["id"] not in out:
+                        out[t["id"]] = dict(t) | {"why": f"twin-of:{fid}"}
+                        nxt.append(t["id"])
+            if r.get("group_id") is not None and r.get("role") in PAIR_ROLES:
+                for p in conn.execute(
+                    "SELECT * FROM files WHERE group_id=? AND id<>? AND role IN (?,?)",
+                    (r["group_id"], fid, *PAIR_ROLES),
+                ):
+                    if p["id"] not in out:
+                        out[p["id"]] = dict(p) | {"why": f"pair-of:{fid}"}
+                        nxt.append(p["id"])
+        frontier = nxt
+    return out
 
 
 def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):

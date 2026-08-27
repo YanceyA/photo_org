@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from photoflow.moves import free_path, warn_if_workdir_inside_out
 
 
@@ -23,3 +25,9 @@ def test_warn_if_workdir_inside_out(tmp_path: Path, capsys):
     assert "WARNING" in capsys.readouterr().out
     warn_if_workdir_inside_out(tmp_path / "work" / "pruned", out)
     assert capsys.readouterr().out == ""
+
+
+def test_free_path_gives_up_after_999_collisions(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(Path, "exists", lambda self: True)
+    with pytest.raises(OSError):
+        free_path(tmp_path / "b.jpg")
