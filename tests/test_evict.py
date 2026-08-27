@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from conftest import pf, q
 
 from photoflow import evict as evict_mod
 from photoflow.config import Config
@@ -571,3 +572,18 @@ def test_evict_source_move_failure_keeps_row_evicted_and_lists_unmoved_path(
     assert str(src / "a" / "IMG_3.jpg") in listed  # still reviewable by the owner
     assert (collect / "a" / "IMG_1.jpg").exists()  # the others moved fine
     assert "1 source(s) failed" in capsys.readouterr().out
+
+
+# ---- CLI -----------------------------------------------------------------------
+
+
+def test_cli_evict_runs_end_to_end(tmp_path: Path):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    conn.close()
+    proc = pf(work, "evict", "--out", str(lib), "--person", "Alice", "--only-alone", "--dry-run")
+    assert "DRY" in proc.stdout
+    assert dests[1].exists()
+    pf(work, "evict", "--out", str(lib), "--person", "Alice", "--file-id", "5")
+    statuses = {r["id"]: r["status"] for r in q(work, "SELECT id, status FROM files")}
+    assert statuses == {i: "skipped_manual" for i in (1, 2, 3, 4, 5)}
+    assert not dests[5].exists()

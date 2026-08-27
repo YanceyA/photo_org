@@ -8,6 +8,7 @@ from pathlib import Path
 from photoflow.apply import cmd_apply
 from photoflow.config import load_config
 from photoflow.db import new_run, open_db
+from photoflow.evict import cmd_evict
 from photoflow.planner import cmd_plan
 from photoflow.prune import cmd_prune_sidecars
 from photoflow.refile import cmd_refile
@@ -95,6 +96,44 @@ def main():
     p.add_argument("--out", required=True, help="output library root")
     p.add_argument("--dry-run", action="store_true")
 
+    p = sub.add_parser(
+        "evict",
+        help=(
+            "move a person's photos out of the library into workdir/evicted/ (never deletes); "
+            "twins and RAW/Live pair partners come along so plan can't copy them back"
+        ),
+    )
+    p.add_argument("--out", required=True, help="output library root (same as apply --out)")
+    p.add_argument(
+        "--person",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="evict every library photo with a face assigned to NAME (repeatable; "
+        "names are durable after `enrich apply`)",
+    )
+    p.add_argument(
+        "--file-id",
+        action="append",
+        default=[],
+        type=int,
+        metavar="ID",
+        help="evict this manifest row (repeatable; ids are in faces.csv / decisions.csv); "
+        "also the way to retry source collection for an already-evicted row",
+    )
+    p.add_argument(
+        "--only-alone",
+        action="store_true",
+        help="skip photos that also contain a *named* person outside this selection",
+    )
+    p.add_argument(
+        "--move-sources",
+        metavar="DIR",
+        help="ALSO move the original source files into DIR for review/manual deletion "
+        "(opt-in exception to read-only sources; still never deletes)",
+    )
+    p.add_argument("--dry-run", action="store_true")
+
     sub.add_parser("status", help="manifest summary")
 
     # enrich: faces + content tags written into the organized library as portable XMP
@@ -133,6 +172,7 @@ def main():
             "apply": cmd_apply,
             "refile": cmd_refile,
             "prune-sidecars": cmd_prune_sidecars,
+            "evict": cmd_evict,
             "status": cmd_status,
         }[args.cmd]
 
