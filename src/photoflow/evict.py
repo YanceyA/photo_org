@@ -159,6 +159,104 @@ def _free_source_path(conn, p: Path) -> Path:
     raise OSError(f"no free name for {p}")
 
 
+def _log(conn, log_fh, run_id, fid, action, detail=""):
+    """Audit + flush per action so the JSONL stays authoritative if the process is killed."""
+    log_action(conn, log_fh, run_id, fid, action, detail)
+    log_fh.flush()
+
+
+def _evict_library_file(
+    conn,
+    log_fh,
+    run_id,
+    fid: int,
+    dest: Path,
+    out_root: Path,
+    evicted_root: Path,
+    tag: str,
+    dry_run: bool,
+) -> str:
+    """Move one library file (+ its provenance .xmp) into workdir/evicted/<rel>.
+
+    Returns "moved" | "missing" (already gone from disk) | "failed" | "outside" (not under
+    --out). The caller updates the manifest row only on "moved" / "missing".
+
+    Partial-row rule (see prune.py): attachment before anchor. If the sidecar move fails
+    nothing else is touched; if the main move fails after the sidecar moved, the sidecar is
+    left orphaned in evicted/ (logged) but the row is left alone, since dest_path still
+    points at a real, unmoved file.
+    """
+    try:
+        rel = dest.resolve().relative_to(out_root)
+    except ValueError:
+        print(f"  not under --out, leaving alone: {dest}  {tag}")
+        return "outside"
+    main_target = free_path(evicted_root / rel)
+    sidecar = dest.with_name(dest.name + ".xmp")
+    sidecar_target = (
+        free_path(main_target.with_name(main_target.name + ".xmp")) if sidecar.exists() else None
+    )
+    if dry_run:
+        if dest.exists():
+            print(f"DRY  {dest}  ->  {main_target}  {tag}")
+        else:
+            print(f"DRY  already gone: {dest}  {tag}")
+        if sidecar_target is not None:
+            print(f"DRY  {sidecar}  ->  {sidecar_target}")
+        return "moved" if dest.exists() else "missing"
+
+    if sidecar_target is not None:
+        try:
+            _move(sidecar, sidecar_target)
+        except OSError as e:
+            print(f"  error: {sidecar}: {e}")
+            _log(conn, log_fh, run_id, fid, "evict_error", str(e))
+            return "failed"
+        _log(conn, log_fh, run_id, fid, "evicted_library", f"{sidecar} -> {sidecar_target}")
+    if not dest.exists():
+        print(f"  already gone: {dest}  {tag}")
+        return "missing"
+    try:
+        _move(dest, main_target)
+    except OSError as e:
+        print(f"  error: {dest}: {e}")
+        _log(conn, log_fh, run_id, fid, "evict_error", str(e))
+        return "failed"
+    _log(conn, log_fh, run_id, fid, "evicted_library", f"{dest} -> {main_target}")
+    return "moved"
+
+
+def _relocate_source(conn, log_fh, run_id, r: dict, move_root: Path, dry_run: bool) -> str:
+    """Move one row's source file into --move-sources DIR/<rel_path>, updating source_path.
+
+    Returns "moved" | "already" (already under DIR) | "missing" | "failed". Sets
+    r["source_path"] / r["moved_now"] on a real move.
+    """
+    sp = Path(r["source_path"])
+    if move_root in sp.resolve().parents:
+        print(f"  already in {move_root}: {sp}")
+        return "already"
+    if not sp.exists():
+        print(f"  source already gone: {sp}")
+        return "missing"
+    rel = Path(r["rel_path"]) if r.get("rel_path") else Path(sp.name)
+    target = _free_source_path(conn, move_root / rel)
+    if dry_run:
+        print(f"DRY  {sp}  ->  {target}")
+        return "moved"
+    try:
+        _move(sp, target)
+    except OSError as e:
+        print(f"  error: {sp}: {e}")
+        _log(conn, log_fh, run_id, r["id"], "evict_error", str(e))
+        return "failed"
+    conn.execute("UPDATE files SET source_path=? WHERE id=?", (str(target), r["id"]))
+    _log(conn, log_fh, run_id, r["id"], "evicted_source", f"{sp} -> {target}")
+    r["source_path"] = str(target)
+    r["moved_now"] = True
+    return "moved"
+
+
 def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
     out_root = Path(args.out).expanduser().resolve()
     evicted_root = workdir / "evicted"
@@ -177,14 +275,15 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         for sr in sorted({r["source_root"] for r in selected.values() if r.get("source_root")}):
             warn_if_inside(move_root, Path(sr), "--move-sources", "a source root")
 
-    moved = marked = missing = failed = outside = already = 0
+    lib = {"moved": 0, "missing": 0, "failed": 0, "outside": 0}
+    marked = already = 0
     sources: list[dict] = []  # rows whose sources to list/move, in id order
 
     for fid in sorted(selected):
         r = selected[fid]
         dest = Path(r["dest_path"]) if r["dest_path"] else None
         tag = f"[{r['why']}]"
-        r["newly"] = False  # marked by THIS run (vs. evicted by an earlier one)
+        r["newly"] = r["moved_now"] = False  # newly = marked by THIS run
 
         # rows an earlier run already evicted: nothing to move or mark, but their sources
         # still flow into phase 3 so a retry with --move-sources can collect them
@@ -196,62 +295,12 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
 
         # 1. library file (+ provenance sidecar) -> workdir/evicted/<rel>
         if dest is not None:
-            try:
-                rel = dest.resolve().relative_to(out_root)
-            except ValueError:
-                print(f"  not under --out, leaving alone: {dest}  {tag}")
-                outside += 1
-                continue
-            main_target = free_path(evicted_root / rel)
-            sidecar = dest.with_name(dest.name + ".xmp")
-            sidecar_target = (
-                free_path(main_target.with_name(main_target.name + ".xmp"))
-                if sidecar.exists()
-                else None
+            outcome = _evict_library_file(
+                conn, log_fh, run_id, fid, dest, out_root, evicted_root, tag, args.dry_run
             )
-            if args.dry_run:
-                if dest.exists():
-                    print(f"DRY  {dest}  ->  {main_target}  {tag}")
-                else:
-                    print(f"DRY  already gone: {dest}  {tag}")
-                if sidecar_target is not None:
-                    print(f"DRY  {sidecar}  ->  {sidecar_target}")
-            else:
-                # Partial-row rule (see prune.py): attachment before anchor; the row is only
-                # updated once the main file actually moved or was already gone.
-                if sidecar_target is not None:
-                    try:
-                        _move(sidecar, sidecar_target)
-                    except OSError as e:
-                        print(f"  error: {sidecar}: {e}")
-                        log_action(conn, log_fh, run_id, fid, "evict_error", str(e))
-                        log_fh.flush()
-                        failed += 1
-                        continue
-                    log_action(
-                        conn,
-                        log_fh,
-                        run_id,
-                        fid,
-                        "evicted_library",
-                        f"{sidecar} -> {sidecar_target}",
-                    )
-                if not dest.exists():
-                    print(f"  already gone: {dest}  {tag}")
-                    missing += 1
-                else:
-                    try:
-                        _move(dest, main_target)
-                    except OSError as e:
-                        print(f"  error: {dest}: {e}")
-                        log_action(conn, log_fh, run_id, fid, "evict_error", str(e))
-                        log_fh.flush()
-                        failed += 1
-                        continue
-                    log_action(
-                        conn, log_fh, run_id, fid, "evicted_library", f"{dest} -> {main_target}"
-                    )
-                    moved += 1
+            lib[outcome] += 1
+            if outcome in ("failed", "outside"):
+                continue
         elif args.dry_run:
             print(f"DRY  mark only (never copied): {r['source_path']}  {tag}")
 
@@ -263,8 +312,7 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
                 (fid,),
             )
             conn.execute("UPDATE faces SET ignored=1 WHERE file_id=? AND person_id IS NULL", (fid,))
-            log_action(conn, log_fh, run_id, fid, "evicted", r["why"])
-            log_fh.flush()
+            _log(conn, log_fh, run_id, fid, "evicted", r["why"])
             marked += 1
             if marked % COMMIT_EVERY == 0:
                 conn.commit()
@@ -274,44 +322,15 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         conn.commit()  # phase-2 state is durable before any source moves
 
     # 3. sources: list for manual review, or (opt-in) move into --move-sources DIR
-    src_moved = src_listed = src_missing = src_failed = src_already = 0
+    src = {"moved": 0, "already": 0, "missing": 0, "failed": 0, "listed": 0}
     for r in sources:
-        sp = Path(r["source_path"])
-        r["moved_now"] = False
         if move_root is None:
             if args.dry_run and r["newly"]:
-                print(f"DRY  list source: {sp}")
-            src_listed += 1
+                print(f"DRY  list source: {r['source_path']}")
+            src["listed"] += 1
             continue
-        if move_root in sp.resolve().parents:
-            print(f"  already in {move_root}: {sp}")
-            src_already += 1
-            continue
-        if not sp.exists():
-            print(f"  source already gone: {sp}")
-            src_missing += 1
-            continue
-        rel = Path(r["rel_path"]) if r.get("rel_path") else Path(sp.name)
-        target = _free_source_path(conn, move_root / rel)
-        if args.dry_run:
-            print(f"DRY  {sp}  ->  {target}")
-            src_moved += 1
-            continue
-        try:
-            _move(sp, target)
-        except OSError as e:
-            print(f"  error: {sp}: {e}")
-            log_action(conn, log_fh, run_id, r["id"], "evict_error", str(e))
-            log_fh.flush()
-            src_failed += 1
-            continue
-        conn.execute("UPDATE files SET source_path=? WHERE id=?", (str(target), r["id"]))
-        log_action(conn, log_fh, run_id, r["id"], "evicted_source", f"{sp} -> {target}")
-        log_fh.flush()
-        r["source_path"] = str(target)
-        r["moved_now"] = True
-        src_moved += 1
-        if src_moved % COMMIT_EVERY == 0:
+        src[_relocate_source(conn, log_fh, run_id, r, move_root, args.dry_run)] += 1
+        if r["moved_now"] and src["moved"] % COMMIT_EVERY == 0:
             conn.commit()
 
     if not args.dry_run:
@@ -327,17 +346,19 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
     verb = "would evict" if args.dry_run else "evicted"
     n = len(sources) - already
     print(
-        f"{verb} {n} row(s): {moved} library file(s) moved, {missing} already gone, "
-        f"{n - moved - missing} marked only (never copied); {already} already evicted, "
-        f"{failed} failed, {outside} outside --out."
+        f"{verb} {n} row(s): {lib['moved']} library file(s) moved, {lib['missing']} already "
+        f"gone, {n - lib['moved'] - lib['missing']} marked only (never copied); {already} "
+        f"already evicted, {lib['failed']} failed, {lib['outside']} outside --out."
     )
     if move_root is not None:
         print(
-            f"sources: {src_moved} moved into {move_root}, {src_already} already there, "
-            f"{src_missing} already gone, {src_failed} source(s) failed."
+            f"sources: {src['moved']} moved into {move_root}, {src['already']} already there, "
+            f"{src['missing']} already gone, {src['failed']} source(s) failed."
         )
     else:
-        print(f"sources: {src_listed} listed in {workdir / 'evicted_sources.txt'} (not touched).")
-    if not args.dry_run and moved:
+        print(
+            f"sources: {src['listed']} listed in {workdir / 'evicted_sources.txt'} (not touched)."
+        )
+    if not args.dry_run and lib["moved"]:
         print(f"library files moved into {evicted_root} (nothing was deleted).")
         print("Immich will see these as removed assets; rescan the external library.")
