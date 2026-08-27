@@ -3,10 +3,12 @@
 No exiftool / model stack needed: manifest rows, faces and library files are built directly.
 """
 
+import shutil
 from pathlib import Path
 
 import pytest
 
+from photoflow import evict as evict_mod
 from photoflow.config import Config
 from photoflow.db import new_run, open_db
 from photoflow.evict import cmd_evict, expand_selection, select_files
@@ -337,6 +339,9 @@ def test_evict_leaves_rows_alone_when_library_file_is_outside_out(tmp_path: Path
     _run(conn, work, lib, person=["Alice"])
     assert conn.execute("SELECT status FROM files WHERE id=3").fetchone()[0] == "copied"
     assert "not under --out" in capsys.readouterr().out
+    assert conn.execute("SELECT COUNT(*) FROM actions WHERE file_id=3").fetchone()[0] == 0
+    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert str(src / "a" / "IMG_3.jpg") not in listed
 
 
 def test_evict_marks_row_whose_library_file_is_already_gone(tmp_path: Path, capsys):
@@ -391,6 +396,10 @@ def test_move_sources_dry_run_touches_nothing(tmp_path: Path, capsys):
     assert not collect.exists()
     assert (src / "a" / "IMG_1.jpg").exists()
     assert str(collect / "a" / "IMG_1.jpg") in capsys.readouterr().out
+    assert conn.execute("SELECT source_path FROM files WHERE id=1").fetchone()[0] == str(
+        src / "a" / "IMG_1.jpg"
+    )
+    assert not (work / "evicted_sources.txt").exists()
 
 
 # ---- the bug this command exists to prevent ------------------------------------
@@ -412,3 +421,153 @@ def test_plan_after_evict_does_not_promote_the_twin(tmp_path: Path):
     assert rows[1]["status"] == "skipped_manual"
     assert not any(rows[i]["role"] == "keep" for i in (1, 2, 3, 4))
     assert rows[5]["status"] == "copied" and rows[5]["role"] == "keep"
+
+
+def test_move_sources_falls_back_to_basename_when_rel_path_is_null(tmp_path: Path):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    conn.execute("UPDATE files SET rel_path=NULL WHERE id=3")
+    conn.commit()
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+    assert (collect / "IMG_3.jpg").read_bytes() == b"src3"
+    assert conn.execute("SELECT source_path FROM files WHERE id=3").fetchone()[0] == str(
+        collect / "IMG_3.jpg"
+    )
+
+
+def test_move_sources_skips_a_target_path_that_a_stale_manifest_row_still_owns(tmp_path: Path):
+    """files.source_path is UNIQUE and scan never deletes rows: a stale row pointing at
+    DIR/<rel> (file long gone) must not make the post-move UPDATE blow up."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    collect = tmp_path / "to_delete"
+    conn.execute(
+        "INSERT INTO files(id, source_path, kind, ext, status, mtime, size) "
+        "VALUES (99, ?, 'image', '.jpg', 'scanned', 1.0, 4)",
+        (str(collect / "a" / "IMG_1.jpg"),),
+    )
+    conn.commit()
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+    assert (collect / "a" / "IMG_1_1.jpg").read_bytes() == b"src1"
+    assert not (collect / "a" / "IMG_1.jpg").exists()
+    assert conn.execute("SELECT source_path FROM files WHERE id=1").fetchone()[0] == str(
+        collect / "a" / "IMG_1_1.jpg"
+    )
+    assert conn.execute("SELECT status FROM files WHERE id=1").fetchone()[0] == "skipped_manual"
+
+
+def test_evict_rerun_is_idempotent(tmp_path: Path, capsys):
+    """A retry (by file id - evicted rows are no longer 'copied', so --person cannot re-find
+    them) moves nothing, renames nothing, logs nothing twice, lists nothing twice."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+    first = (work / "evicted_sources.txt").read_text(encoding="utf-8")
+    snapshot = sorted(str(p.relative_to(collect)) for p in collect.rglob("*") if p.is_file())
+
+    _run(conn, work, lib, file_id=[1, 3], move_sources=str(collect))
+    out = capsys.readouterr().out
+    assert "already evicted" in out and "already in" in out
+
+    assert (work / "evicted_sources.txt").read_text(encoding="utf-8") == first
+    assert (
+        sorted(str(p.relative_to(collect)) for p in collect.rglob("*") if p.is_file()) == snapshot
+    )
+    assert not (collect / "a" / "IMG_1_1.jpg").exists()
+    actions = [r["action"] for r in conn.execute("SELECT action FROM actions")]
+    assert actions.count("evicted") == 4
+    assert actions.count("evicted_source") == 4
+    lines = first.splitlines()
+    assert len(lines) == len(set(lines)) == 4
+
+
+def test_evict_rerun_with_move_sources_relocates_sources_of_already_evicted_rows(tmp_path: Path):
+    """First run without --move-sources, second run with: rows are already evicted but
+    their sources still need collecting."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _run(conn, work, lib, person=["Alice"])
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, file_id=[1, 3], move_sources=str(collect))
+    for rel in ALICE_SOURCES:
+        assert (collect / rel).exists(), rel
+    actions = [r["action"] for r in conn.execute("SELECT action FROM actions")]
+    assert actions.count("evicted") == 4  # not logged a second time
+    assert actions.count("evicted_source") == 4
+    lines = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 8  # 4 listed by run 1 (src/ paths) + 4 moved by run 2 (DIR paths)
+    assert str(collect / "a" / "IMG_1.jpg") in lines
+
+
+def test_evict_warns_when_move_sources_is_inside_a_source_root_or_out(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _run(conn, work, lib, person=["Alice"], move_sources=str(src / "to_delete"), dry_run=True)
+    out = capsys.readouterr().out
+    assert "WARNING: --move-sources is inside a source root" in out
+
+    conn, work, lib, src, dests = _fixture(tmp_path / "second")
+    _run(conn, work, lib, person=["Alice"], move_sources=str(lib / "to_delete"), dry_run=True)
+    out = capsys.readouterr().out
+    assert "WARNING: --move-sources is inside --out" in out
+
+
+# ---- failure ordering (partial-row rule) ---------------------------------------
+
+
+def _flaky(monkeypatch, suffix: str):
+    real_move = shutil.move
+
+    def flaky_move(s, d):
+        if str(s).endswith(suffix):
+            raise PermissionError("locked by another process")
+        return real_move(s, d)
+
+    monkeypatch.setattr(evict_mod.shutil, "move", flaky_move)
+
+
+def test_evict_sidecar_move_failure_leaves_the_row_untouched(tmp_path: Path, monkeypatch, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _flaky(monkeypatch, ".xmp")
+    _run(conn, work, lib, person=["Alice"])
+
+    assert dests[4].exists() and dests[4].with_name(dests[4].name + ".xmp").exists()
+    assert conn.execute("SELECT status FROM files WHERE id=4").fetchone()[0] == "copied"
+    assert not (work / "evicted" / "2020" / "01" / dests[4].name).exists()
+    # rows 1 and 3 (no sidecar) still evicted
+    assert conn.execute("SELECT status FROM files WHERE id=1").fetchone()[0] == "skipped_manual"
+    actions = [(r["file_id"], r["action"]) for r in conn.execute("SELECT * FROM actions")]
+    assert (4, "evict_error") in actions and (4, "evicted") not in actions
+    assert "1 failed" in capsys.readouterr().out
+    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert str(src / "a" / "IMG_1.cr2") not in listed
+
+
+def test_evict_main_move_failure_after_sidecar_moved_leaves_row_copied(tmp_path: Path, monkeypatch):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _flaky(monkeypatch, ".cr2")
+    _run(conn, work, lib, person=["Alice"])
+
+    assert dests[4].exists()  # main still in the library
+    assert (work / "evicted" / "2020" / "01" / (dests[4].name + ".xmp")).exists()  # orphan
+    assert conn.execute("SELECT status FROM files WHERE id=4").fetchone()[0] == "copied"
+    actions = [(r["file_id"], r["action"]) for r in conn.execute("SELECT * FROM actions")]
+    assert (4, "evict_error") in actions and (4, "evicted") not in actions
+
+
+def test_evict_source_move_failure_keeps_row_evicted_and_lists_unmoved_path(
+    tmp_path: Path, monkeypatch, capsys
+):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _flaky(monkeypatch, "IMG_3.jpg")
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+
+    assert conn.execute("SELECT status FROM files WHERE id=3").fetchone()[0] == "skipped_manual"
+    assert (src / "a" / "IMG_3.jpg").exists() and not (collect / "a" / "IMG_3.jpg").exists()
+    assert conn.execute("SELECT source_path FROM files WHERE id=3").fetchone()[0] == str(
+        src / "a" / "IMG_3.jpg"
+    )
+    actions = [(r["file_id"], r["action"]) for r in conn.execute("SELECT * FROM actions")]
+    assert (3, "evict_error") in actions and (3, "evicted") in actions
+    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert str(src / "a" / "IMG_3.jpg") in listed  # still reviewable by the owner
+    assert (collect / "a" / "IMG_1.jpg").exists()  # the others moved fine
+    assert "1 source(s) failed" in capsys.readouterr().out
