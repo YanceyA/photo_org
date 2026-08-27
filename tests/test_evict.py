@@ -574,6 +574,33 @@ def test_evict_source_move_failure_keeps_row_evicted_and_lists_unmoved_path(
     assert "1 source(s) failed" in capsys.readouterr().out
 
 
+def test_twin_skipped_in_review_is_still_marked_and_listed(tmp_path: Path):
+    """A twin the owner skipped on the review page is skipped_manual with no dest_path,
+    but was never evicted (no 'evicted' action) - it must be listed like any other twin."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    conn.execute("UPDATE files SET status='skipped_manual', role=NULL, group_id=NULL WHERE id=2")
+    conn.commit()
+    _run(conn, work, lib, person=["Alice"])
+    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert str(src / "b" / "IMG_1 copy.jpg") in listed
+    n = conn.execute(
+        "SELECT COUNT(*) FROM actions WHERE file_id=2 AND action='evicted'"
+    ).fetchone()[0]
+    assert n == 1
+
+
+def test_move_sources_falls_back_to_basename_when_rel_path_is_absolute(tmp_path: Path):
+    """A hand-edited absolute rel_path must not let the target escape DIR."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    escape = tmp_path / "elsewhere" / "IMG_3.jpg"
+    conn.execute("UPDATE files SET rel_path=? WHERE id=3", (str(escape),))
+    conn.commit()
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+    assert (collect / "IMG_3.jpg").read_bytes() == b"src3"
+    assert not escape.exists()
+
+
 # ---- CLI -----------------------------------------------------------------------
 
 

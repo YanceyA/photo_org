@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+from itertools import chain
 from pathlib import Path
 from typing import NoReturn
 
@@ -140,6 +141,15 @@ def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
     return out
 
 
+def _was_evicted(conn, fid: int) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM actions WHERE file_id=? AND action='evicted' LIMIT 1", (fid,)
+        ).fetchone()
+        is not None
+    )
+
+
 def _move(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
@@ -149,7 +159,7 @@ def _free_source_path(conn, p: Path) -> Path:
     """Like moves.free_path, but a candidate must also be free in the manifest:
     files.source_path is UNIQUE and scan never deletes rows, so a stale row still pointing
     at DIR/<rel> (file long gone) would make the post-move UPDATE fail after the move."""
-    cands = [p] + [p.with_name(f"{p.stem}_{n}{p.suffix}") for n in range(1, 1000)]
+    cands = chain((p,), (p.with_name(f"{p.stem}_{n}{p.suffix}") for n in range(1, 1000)))
     for cand in cands:
         if cand.exists():
             continue
@@ -240,6 +250,8 @@ def _relocate_source(conn, log_fh, run_id, r: dict, move_root: Path, dry_run: bo
         print(f"  source already gone: {sp}")
         return "missing"
     rel = Path(r["rel_path"]) if r.get("rel_path") else Path(sp.name)
+    if rel.is_absolute():  # hand-edited manifest: never let the target escape DIR
+        rel = Path(sp.name)
     target = _free_source_path(conn, move_root / rel)
     if dry_run:
         print(f"DRY  {sp}  ->  {target}")
@@ -286,8 +298,10 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         r["newly"] = r["moved_now"] = False  # newly = marked by THIS run
 
         # rows an earlier run already evicted: nothing to move or mark, but their sources
-        # still flow into phase 3 so a retry with --move-sources can collect them
-        if r["status"] == "skipped_manual" and dest is None:
+        # still flow into phase 3 so a retry with --move-sources can collect them. A twin the
+        # owner skipped on the review page is also skipped_manual without a dest, but has no
+        # 'evicted' action yet - it must still be marked and listed like any other twin.
+        if r["status"] == "skipped_manual" and dest is None and _was_evicted(conn, fid):
             print(f"  already evicted: {r['source_path']}  {tag}")
             already += 1
             sources.append(r)
