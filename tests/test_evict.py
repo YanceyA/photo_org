@@ -391,3 +391,24 @@ def test_move_sources_dry_run_touches_nothing(tmp_path: Path, capsys):
     assert not collect.exists()
     assert (src / "a" / "IMG_1.jpg").exists()
     assert str(collect / "a" / "IMG_1.jpg") in capsys.readouterr().out
+
+
+# ---- the bug this command exists to prevent ------------------------------------
+
+
+def test_plan_after_evict_does_not_promote_the_twin(tmp_path: Path):
+    """Row 2 is a byte-identical twin of evicted row 1. If evict only marked row 1,
+    plan would make row 2 the keeper and the next apply would copy the photo back."""
+    from photoflow.planner import cmd_plan
+
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _run(conn, work, lib, person=["Alice"])
+    run_id = new_run(conn, "plan", {})
+    with open(work / "logs" / f"plan_{run_id}.jsonl", "a", encoding="utf-8") as fh:
+        cmd_plan(conn, work, run_id, fh, Args(lib), Config())
+
+    rows = {r["id"]: r for r in conn.execute("SELECT id, status, role FROM files")}
+    assert rows[2]["status"] == "skipped_manual" and rows[2]["role"] is None
+    assert rows[1]["status"] == "skipped_manual"
+    assert not any(rows[i]["role"] == "keep" for i in (1, 2, 3, 4))
+    assert rows[5]["status"] == "copied" and rows[5]["role"] == "keep"
