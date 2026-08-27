@@ -145,6 +145,19 @@ def _run(conn, work, lib, **kw):
         cmd_evict(conn, work, run_id, fh, Args(lib, **kw), Config())
 
 
+def _listed(work) -> list[tuple[int, str]]:
+    """evicted_sources.txt rows as (manifest id, path)."""
+    out = []
+    for line in (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines():
+        fid, path = line.split("	", 1)
+        out.append((int(fid), path))
+    return out
+
+
+def _listed_paths(work) -> list[str]:
+    return [path for _, path in _listed(work)]
+
+
 # ---- selection -----------------------------------------------------------------
 
 
@@ -287,7 +300,7 @@ def test_expand_pairs_in_non_ascii_folder(tmp_path: Path):
 ALICE_SOURCES = ("a/IMG_1.jpg", "b/IMG_1 copy.jpg", "a/IMG_3.jpg", "a/IMG_1.cr2")
 
 
-def test_evict_moves_library_files_and_marks_rows(tmp_path: Path):
+def test_evict_moves_library_files_and_marks_rows(tmp_path: Path, capsys):
     conn, work, lib, src, dests = _fixture(tmp_path)
     _run(conn, work, lib, person=["Alice"])
 
@@ -309,8 +322,10 @@ def test_evict_moves_library_files_and_marks_rows(tmp_path: Path):
     # sources are NOT touched without --move-sources ...
     assert all((src / r).exists() for r in ALICE_SOURCES)
     # ... but they are listed for manual review (twins + pairs included)
-    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
-    assert sorted(listed) == sorted(str(src / r) for r in ALICE_SOURCES)
+    assert sorted(_listed(work)) == sorted(
+        (fid, str(src / r)) for fid, r in zip((1, 2, 3, 4), ALICE_SOURCES, strict=True)
+    )
+    assert "sources: 4 newly listed" in capsys.readouterr().out
 
     # the unassigned stranger face on file 1 will never resurface in review/assign
     faces = conn.execute("SELECT person_id, ignored FROM faces WHERE file_id=1").fetchall()
@@ -331,6 +346,8 @@ def test_evict_dry_run_changes_nothing(tmp_path: Path, capsys):
     assert statuses == {"copied"}
     out = capsys.readouterr().out
     assert "DRY" in out and "twin-of:1" in out and "pair-of:1" in out
+    for fid in (1, 2, 3, 4):  # ids are the handle for --file-id retries, so print them
+        assert f"#{fid} " in out, fid
 
 
 def test_evict_leaves_rows_alone_when_library_file_is_outside_out(tmp_path: Path, capsys):
@@ -341,8 +358,7 @@ def test_evict_leaves_rows_alone_when_library_file_is_outside_out(tmp_path: Path
     assert conn.execute("SELECT status FROM files WHERE id=3").fetchone()[0] == "copied"
     assert "not under --out" in capsys.readouterr().out
     assert conn.execute("SELECT COUNT(*) FROM actions WHERE file_id=3").fetchone()[0] == 0
-    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
-    assert str(src / "a" / "IMG_3.jpg") not in listed
+    assert str(src / "a" / "IMG_3.jpg") not in _listed_paths(work)
 
 
 def test_evict_marks_row_whose_library_file_is_already_gone(tmp_path: Path, capsys):
@@ -370,8 +386,7 @@ def test_move_sources_relocates_originals_preserving_rel_path(tmp_path: Path):
     rows = {r["id"]: r["source_path"] for r in conn.execute("SELECT id, source_path FROM files")}
     assert rows[1] == str(collect / "a" / "IMG_1.jpg")
     assert rows[5] == str(src / "a" / "IMG_5.jpg")
-    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
-    assert str(collect / "a" / "IMG_1.jpg") in listed
+    assert (1, str(collect / "a" / "IMG_1.jpg")) in _listed(work)
     actions = [r["action"] for r in conn.execute("SELECT action FROM actions")]
     assert actions.count("evicted_source") == 4
 
@@ -493,9 +508,9 @@ def test_evict_rerun_with_move_sources_relocates_sources_of_already_evicted_rows
     actions = [r["action"] for r in conn.execute("SELECT action FROM actions")]
     assert actions.count("evicted") == 4  # not logged a second time
     assert actions.count("evicted_source") == 4
-    lines = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    lines = _listed(work)
     assert len(lines) == 8  # 4 listed by run 1 (src/ paths) + 4 moved by run 2 (DIR paths)
-    assert str(collect / "a" / "IMG_1.jpg") in lines
+    assert (1, str(collect / "a" / "IMG_1.jpg")) in lines
 
 
 def test_evict_warns_when_move_sources_is_inside_a_source_root_or_out(tmp_path: Path, capsys):
@@ -537,8 +552,7 @@ def test_evict_sidecar_move_failure_leaves_the_row_untouched(tmp_path: Path, mon
     actions = [(r["file_id"], r["action"]) for r in conn.execute("SELECT * FROM actions")]
     assert (4, "evict_error") in actions and (4, "evicted") not in actions
     assert "1 failed" in capsys.readouterr().out
-    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
-    assert str(src / "a" / "IMG_1.cr2") not in listed
+    assert str(src / "a" / "IMG_1.cr2") not in _listed_paths(work)
 
 
 def test_evict_main_move_failure_after_sidecar_moved_leaves_row_copied(tmp_path: Path, monkeypatch):
@@ -568,8 +582,7 @@ def test_evict_source_move_failure_keeps_row_evicted_and_lists_unmoved_path(
     )
     actions = [(r["file_id"], r["action"]) for r in conn.execute("SELECT * FROM actions")]
     assert (3, "evict_error") in actions and (3, "evicted") in actions
-    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
-    assert str(src / "a" / "IMG_3.jpg") in listed  # still reviewable by the owner
+    assert (3, str(src / "a" / "IMG_3.jpg")) in _listed(work)  # still reviewable by the owner
     assert (collect / "a" / "IMG_1.jpg").exists()  # the others moved fine
     assert "1 source(s) failed" in capsys.readouterr().out
 
@@ -581,8 +594,7 @@ def test_twin_skipped_in_review_is_still_marked_and_listed(tmp_path: Path):
     conn.execute("UPDATE files SET status='skipped_manual', role=NULL, group_id=NULL WHERE id=2")
     conn.commit()
     _run(conn, work, lib, person=["Alice"])
-    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
-    assert str(src / "b" / "IMG_1 copy.jpg") in listed
+    assert (2, str(src / "b" / "IMG_1 copy.jpg")) in _listed(work)
     n = conn.execute(
         "SELECT COUNT(*) FROM actions WHERE file_id=2 AND action='evicted'"
     ).fetchone()[0]
@@ -625,3 +637,32 @@ def test_cli_evict_runs_end_to_end(tmp_path: Path):
     statuses = {r["id"]: r["status"] for r in q(work, "SELECT id, status FROM files")}
     assert statuses == {i: "skipped_manual" for i in (1, 2, 3, 4, 5)}
     assert not dests[5].exists()
+
+
+def test_rerun_without_move_sources_lists_nothing_new(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    _run(conn, work, lib, person=["Alice"])
+    first = (work / "evicted_sources.txt").read_text(encoding="utf-8")
+    _run(conn, work, lib, file_id=[1, 3])
+    out = capsys.readouterr().out
+    assert "sources: 0 newly listed" in out
+    assert "#1 " in out  # already-evicted lines carry the id too
+    assert (work / "evicted_sources.txt").read_text(encoding="utf-8") == first
+
+
+def test_evict_resets_enrich_applied_state(tmp_path: Path):
+    """If the owner later reverses an eviction and the file is re-copied, `enrich apply`
+    must not skip it because the old applied_sig still matches."""
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    for fid in (1, 5):
+        conn.execute(
+            "INSERT INTO enrich_state(file_id, faces_done, tags_done, applied, applied_sig, "
+            "errors) VALUES (?,1,1,1,'sig',2)",
+            (fid,),
+        )
+    conn.commit()
+    _run(conn, work, lib, person=["Alice"])
+    rows = {r["file_id"]: dict(r) for r in conn.execute("SELECT * FROM enrich_state")}
+    assert rows[1]["applied"] == 0 and rows[1]["applied_sig"] is None
+    assert (rows[1]["faces_done"], rows[1]["tags_done"], rows[1]["errors"]) == (1, 1, 2)
+    assert rows[5]["applied"] == 1 and rows[5]["applied_sig"] == "sig"

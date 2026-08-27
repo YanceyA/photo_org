@@ -190,7 +190,7 @@ def _evict_library_file(
     try:
         rel = dest.resolve().relative_to(out_root)
     except ValueError:
-        print(f"  not under --out, leaving alone: {dest}  {tag}")
+        print(f"  {tag} not under --out, leaving alone: {dest}")
         return "outside"
     main_target = free_path(evicted_root / rel)
     sidecar = dest.with_name(dest.name + ".xmp")
@@ -199,28 +199,28 @@ def _evict_library_file(
     )
     if dry_run:
         if dest.exists():
-            print(f"DRY  {dest}  ->  {main_target}  {tag}")
+            print(f"DRY  {tag} {dest}  ->  {main_target}")
         else:
-            print(f"DRY  already gone: {dest}  {tag}")
+            print(f"DRY  {tag} already gone: {dest}")
         if sidecar_target is not None:
-            print(f"DRY  {sidecar}  ->  {sidecar_target}")
+            print(f"DRY  {tag} {sidecar}  ->  {sidecar_target}")
         return "moved" if dest.exists() else "missing"
 
     if sidecar_target is not None:
         try:
             _move(sidecar, sidecar_target)
         except OSError as e:
-            print(f"  error: {sidecar}: {e}")
+            print(f"  {tag} error: {sidecar}: {e}")
             _log(conn, log_fh, run_id, fid, "evict_error", str(e))
             return "failed"
         _log(conn, log_fh, run_id, fid, "evicted_library", f"{sidecar} -> {sidecar_target}")
     if not dest.exists():
-        print(f"  already gone: {dest}  {tag}")
+        print(f"  {tag} already gone: {dest}")
         return "missing"
     try:
         _move(dest, main_target)
     except OSError as e:
-        print(f"  error: {dest}: {e}")
+        print(f"  {tag} error: {dest}: {e}")
         _log(conn, log_fh, run_id, fid, "evict_error", str(e))
         return "failed"
     _log(conn, log_fh, run_id, fid, "evicted_library", f"{dest} -> {main_target}")
@@ -234,11 +234,12 @@ def _relocate_source(conn, log_fh, run_id, r: dict, move_root: Path, dry_run: bo
     r["source_path"] / r["moved_now"] on a real move.
     """
     sp = Path(r["source_path"])
+    tag = f"#{r['id']}"
     if move_root in sp.resolve().parents:
-        print(f"  already in {move_root}: {sp}")
+        print(f"  {tag} already in {move_root}: {sp}")
         return "already"
     if not sp.exists():
-        print(f"  source already gone: {sp}")
+        print(f"  {tag} source already gone: {sp}")
         return "missing"
     rel = Path(r["rel_path"]) if r.get("rel_path") else Path(sp.name)
     # hand-edited manifest: never let the target escape DIR. `anchor` catches absolute,
@@ -248,12 +249,12 @@ def _relocate_source(conn, log_fh, run_id, r: dict, move_root: Path, dry_run: bo
         rel = Path(sp.name)
     target = _free_source_path(conn, move_root / rel)
     if dry_run:
-        print(f"DRY  {sp}  ->  {target}")
+        print(f"DRY  {tag} {sp}  ->  {target}")
         return "moved"
     try:
         _move(sp, target)
     except OSError as e:
-        print(f"  error: {sp}: {e}")
+        print(f"  {tag} error: {sp}: {e}")
         _log(conn, log_fh, run_id, r["id"], "evict_error", str(e))
         return "failed"
     conn.execute("UPDATE files SET source_path=? WHERE id=?", (str(target), r["id"]))
@@ -292,7 +293,7 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
     for fid in sorted(selected):
         r = selected[fid]
         dest = Path(r["dest_path"]) if r["dest_path"] else None
-        tag = f"[{r['why']}]"
+        tag = f"#{fid} [{r['why']}]"  # the id is the handle for a --file-id retry
         r["newly"] = r["moved_now"] = False  # newly = marked by THIS run
 
         # rows an earlier run already evicted: nothing to move or mark, but their sources
@@ -300,7 +301,7 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         # owner skipped on the review page is also skipped_manual without a dest, but has no
         # 'evicted' action yet - it must still be marked and listed like any other twin.
         if r["status"] == "skipped_manual" and dest is None and fid in evicted_ids:
-            print(f"  already evicted: {r['source_path']}  {tag}")
+            print(f"  {tag} already evicted: {r['source_path']}")
             already += 1
             sources.append(r)
             continue
@@ -314,7 +315,7 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
             if outcome in ("failed", "outside"):
                 continue
         elif args.dry_run:
-            print(f"DRY  mark only (never copied): {r['source_path']}  {tag}")
+            print(f"DRY  {tag} mark only (never copied): {r['source_path']}")
 
         # 2. the manifest row: durable skipped_manual, derived state cleared
         if not args.dry_run:
@@ -324,6 +325,11 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
                 (fid,),
             )
             conn.execute("UPDATE faces SET ignored=1 WHERE file_id=? AND person_id IS NULL", (fid,))
+            # a reversed eviction gets a fresh copy: enrich apply must not skip it because
+            # the sig of what it wrote into the *evicted* file still matches
+            conn.execute(
+                "UPDATE enrich_state SET applied=0, applied_sig=NULL WHERE file_id=?", (fid,)
+            )
             _log(conn, log_fh, run_id, fid, "evicted", r["why"])
             marked += 1
             if marked % COMMIT_EVERY == 0:
@@ -337,9 +343,10 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
     src = {"moved": 0, "already": 0, "missing": 0, "failed": 0, "listed": 0}
     for r in sources:
         if move_root is None:
-            if args.dry_run and r["newly"]:
-                print(f"DRY  list source: {r['source_path']}")
-            src["listed"] += 1
+            if r["newly"]:  # only rows marked this run get a new line in the file
+                if args.dry_run:
+                    print(f"DRY  #{r['id']} list source: {r['source_path']}")
+                src["listed"] += 1
             continue
         src[_relocate_source(conn, log_fh, run_id, r, move_root, args.dry_run)] += 1
         if r["moved_now"] and src["moved"] % COMMIT_EVERY == 0:
@@ -352,8 +359,8 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         to_list = [r for r in sources if r["newly"] or r["moved_now"]]
         if to_list:
             with open(workdir / "evicted_sources.txt", "a", encoding="utf-8") as fh:
-                for r in to_list:
-                    fh.write(r["source_path"] + "\n")
+                for r in to_list:  # <manifest id>\t<current path>
+                    fh.write(f"{r['id']}\t{r['source_path']}\n")
 
     verb = "would evict" if args.dry_run else "evicted"
     n = len(sources) - already
@@ -369,7 +376,8 @@ def cmd_evict(conn, workdir, run_id, log_fh, args, cfg):
         )
     else:
         print(
-            f"sources: {src['listed']} listed in {workdir / 'evicted_sources.txt'} (not touched)."
+            f"sources: {src['listed']} newly listed in {workdir / 'evicted_sources.txt'} "
+            f"(not touched)."
         )
     if not args.dry_run and lib["moved"]:
         print(f"library files moved into {evicted_root} (nothing was deleted).")
