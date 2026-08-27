@@ -346,3 +346,48 @@ def test_evict_marks_row_whose_library_file_is_already_gone(tmp_path: Path, caps
     row = conn.execute("SELECT status, dest_path FROM files WHERE id=3").fetchone()
     assert (row["status"], row["dest_path"]) == ("skipped_manual", None)
     assert "already gone" in capsys.readouterr().out
+
+
+# ---- --move-sources ------------------------------------------------------------
+
+
+def test_move_sources_relocates_originals_preserving_rel_path(tmp_path: Path):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+
+    for rel in ALICE_SOURCES:
+        assert not (src / rel).exists(), rel
+        assert (collect / rel).exists(), rel
+    assert (src / "a" / "IMG_5.jpg").exists()  # Bob's photo stays
+
+    rows = {r["id"]: r["source_path"] for r in conn.execute("SELECT id, source_path FROM files")}
+    assert rows[1] == str(collect / "a" / "IMG_1.jpg")
+    assert rows[5] == str(src / "a" / "IMG_5.jpg")
+    listed = (work / "evicted_sources.txt").read_text(encoding="utf-8").splitlines()
+    assert str(collect / "a" / "IMG_1.jpg") in listed
+    actions = [r["action"] for r in conn.execute("SELECT action FROM actions")]
+    assert actions.count("evicted_source") == 4
+
+
+def test_move_sources_never_overwrites_and_skips_missing(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    collect = tmp_path / "to_delete"
+    (collect / "a").mkdir(parents=True)
+    (collect / "a" / "IMG_1.jpg").write_bytes(b"pre-existing")
+    (src / "a" / "IMG_3.jpg").unlink()
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect))
+    assert (collect / "a" / "IMG_1.jpg").read_bytes() == b"pre-existing"
+    assert (collect / "a" / "IMG_1_1.jpg").read_bytes() == b"src1"
+    assert "source already gone" in capsys.readouterr().out
+    # the row whose source vanished is still evicted from the library
+    assert conn.execute("SELECT status FROM files WHERE id=3").fetchone()[0] == "skipped_manual"
+
+
+def test_move_sources_dry_run_touches_nothing(tmp_path: Path, capsys):
+    conn, work, lib, src, dests = _fixture(tmp_path)
+    collect = tmp_path / "to_delete"
+    _run(conn, work, lib, person=["Alice"], move_sources=str(collect), dry_run=True)
+    assert not collect.exists()
+    assert (src / "a" / "IMG_1.jpg").exists()
+    assert str(collect / "a" / "IMG_1.jpg") in capsys.readouterr().out
