@@ -1,7 +1,9 @@
 """Unit tests for cmd_plan: keeper preference, idempotence, live-pair dates."""
 
+import csv
 import os
 import shutil
+import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
@@ -112,3 +114,186 @@ def test_live_pair_video_inherits_date(tmp_path: Path):
     assert mp4["role"] == "live_pair"
     assert mp4["date_source"] == "exif"
     assert mp4["date_taken"] == rows["clip.jpg"]["date_taken"] == "2017-05-01T09:15:30"
+
+
+# ---- exact twins of a rejected (skipped_manual) file must never be resurrected
+
+
+def _near_dupe_pair(folder: Path) -> tuple[Path, Path]:
+    """Two pHash-identical, byte-different JPEGs (same recipe as the conftest sunset pair)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    big, small = folder / "sunset_big.jpg", folder / "sunset_small.jpg"
+    img = _gradient(1000, 750, seed=11)
+    img.save(big, "JPEG", quality=92)
+    img.resize((400, 300)).save(small, "JPEG", quality=70)
+    return big, small
+
+
+def _decide(work: Path, decisions: dict[str, str]) -> None:
+    """Run review, then fill decisions.csv by source file name."""
+    pf(work, "review")
+    dec = work / "decisions.csv"
+    with open(dec, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        r["decision"] = decisions[Path(r["source_path"]).name]
+    with open(dec, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _by_name(work: Path) -> dict[str, dict]:
+    return {Path(r["source_path"]).name: dict(r) for r in q(work, "SELECT * FROM files")}
+
+
+def _lib_files(lib: Path) -> set[Path]:
+    return {p for p in lib.rglob("*") if p.is_file()} if lib.exists() else set()
+
+
+def test_twin_of_rejected_file_is_exact_dupe_not_keeper(tmp_path: Path):
+    work, lib = tmp_path / "work", tmp_path / "lib"
+    _, small = _near_dupe_pair(tmp_path / "src")
+    pf(work, "scan", str(tmp_path / "src"))
+    pf(work, "plan")
+    _decide(work, {"sunset_big.jpg": "skip", "sunset_small.jpg": "skip"})
+    pf(work, "apply", "--out", str(lib))
+    rejected = _by_name(work)["sunset_small.jpg"]
+    assert rejected["status"] == "skipped_manual"
+    assert _lib_files(lib) == set()
+
+    # a backup folder holds a byte-identical copy of the rejected file
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    shutil.copy2(small, backup / "twin.jpg")
+    pf(work, "scan", str(backup))
+    pf(work, "plan")
+
+    rows = _by_name(work)
+    twin = rows["twin.jpg"]
+    assert twin["role"] == "exact_dupe"  # not keep / review
+    assert twin["dupe_of"] == rejected["id"]
+    assert twin["group_id"] is not None
+    assert twin["status"] == "planned"
+    assert rows["sunset_small.jpg"] == rejected  # the manual decision row is untouched
+
+    pf(work, "apply", "--out", str(lib))
+    assert _by_name(work)["twin.jpg"]["status"] == "skipped_dupe"
+    assert _lib_files(lib) == set()  # the rejected content was not resurrected
+
+    # idempotent: another plan/apply round changes nothing
+    pf(work, "plan")
+    pf(work, "apply", "--out", str(lib))
+    rows = _by_name(work)
+    assert rows["twin.jpg"]["role"] == "exact_dupe"
+    assert rows["twin.jpg"]["status"] == "skipped_dupe"
+    assert rows["sunset_small.jpg"] == rejected
+    assert _lib_files(lib) == set()
+
+
+def test_twin_of_rejected_file_does_not_reopen_review_with_copied_near_dupe(tmp_path: Path):
+    work, lib = tmp_path / "work", tmp_path / "lib"
+    _, small = _near_dupe_pair(tmp_path / "src")
+    pf(work, "scan", str(tmp_path / "src"))
+    pf(work, "plan")
+    _decide(work, {"sunset_big.jpg": "keep", "sunset_small.jpg": "skip"})
+    pf(work, "apply", "--out", str(lib))
+    before_rows = _by_name(work)
+    assert before_rows["sunset_big.jpg"]["status"] == "copied"
+    assert before_rows["sunset_small.jpg"]["status"] == "skipped_manual"
+    before_lib = _lib_files(lib)
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    shutil.copy2(small, backup / "twin.jpg")
+    pf(work, "scan", str(backup))
+    out = pf(work, "plan").stdout
+    assert "0 near-dupe groups need review" in out
+
+    rows = _by_name(work)
+    assert rows["twin.jpg"]["role"] == "exact_dupe"
+    assert rows["twin.jpg"]["dupe_of"] == before_rows["sunset_small.jpg"]["id"]
+    assert rows["sunset_big.jpg"]["role"] == "keep"  # copied keeper not dragged back to review
+    assert rows["sunset_big.jpg"]["status"] == "copied"
+    assert rows["sunset_small.jpg"] == before_rows["sunset_small.jpg"]
+    assert not q(work, "SELECT id FROM files WHERE status='review'")
+
+    pf(work, "apply", "--out", str(lib))
+    assert _by_name(work)["twin.jpg"]["status"] == "skipped_dupe"
+    assert _lib_files(lib) == before_lib
+
+    # decisions.csv carry-forward still works: the skip survives regeneration
+    pf(work, "review")
+    with open(work / "decisions.csv", newline="", encoding="utf-8") as f:
+        kept = {r["file_id"]: r["decision"] for r in csv.DictReader(f) if r["decision"]}
+    assert kept == {str(before_rows["sunset_small.jpg"]["id"]): "skip"}
+
+
+def test_copied_member_stays_keeper_when_group_also_has_a_rejected_member(tmp_path: Path):
+    work, lib = tmp_path / "work", tmp_path / "lib"
+    src = tmp_path / "src"
+    src.mkdir()
+    first = src / "first.jpg"
+    _gradient(640, 480, seed=24).save(first, "JPEG", quality=92)
+    shutil.copy2(first, src / "second.jpg")
+    os.utime(first, (MTIME_2018, MTIME_2018))
+    os.utime(src / "second.jpg", (MTIME_2020, MTIME_2020))
+    pf(work, "scan", str(src))
+    pf(work, "plan")
+    pf(work, "apply", "--out", str(lib))
+    assert _by_name(work)["first.jpg"]["status"] == "copied"
+
+    # no CLI path yields copied + skipped_manual in one hash group (evict takes every twin),
+    # so mark the second copy rejected directly, the way a hand-edited manifest would
+    conn = sqlite3.connect(work / "photoflow.db")
+    conn.execute("UPDATE files SET status='skipped_manual' WHERE source_path LIKE '%second.jpg'")
+    conn.commit()
+    conn.close()
+    rejected = _by_name(work)["second.jpg"]
+    before_lib = _lib_files(lib)
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    shutil.copy2(first, backup / "third.jpg")
+    os.utime(backup / "third.jpg", (MTIME_2018 - 86400, MTIME_2018 - 86400))
+    pf(work, "scan", str(backup))
+    pf(work, "plan")
+
+    rows = _by_name(work)
+    assert rows["first.jpg"]["role"] == "keep"
+    assert rows["first.jpg"]["status"] == "copied"
+    assert rows["third.jpg"]["role"] == "exact_dupe"
+    assert rows["third.jpg"]["dupe_of"] == rows["first.jpg"]["id"]
+    assert rows["third.jpg"]["group_id"] == rows["first.jpg"]["group_id"]
+    assert rows["second.jpg"] == rejected
+
+    pf(work, "apply", "--out", str(lib))
+    assert _by_name(work)["third.jpg"]["status"] == "skipped_dupe"
+    assert _lib_files(lib) == before_lib
+
+
+def test_rejected_file_twin_never_becomes_a_raw_pair_keeper(tmp_path: Path):
+    work, lib = tmp_path / "work", tmp_path / "lib"
+    _, small = _near_dupe_pair(tmp_path / "src")
+    pf(work, "scan", str(tmp_path / "src"))
+    pf(work, "plan")
+    _decide(work, {"sunset_big.jpg": "skip", "sunset_small.jpg": "skip"})
+    pf(work, "apply", "--out", str(lib))
+
+    # the twin sits beside a same-stem RAW: the RAW is a new file and is kept on its own,
+    # but the twin must stay an exact dupe rather than being upgraded to raw_jpeg_pair
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    shutil.copy2(small, backup / "shot.jpg")
+    (backup / "shot.dng").write_bytes(b"\x00RAWPAYLOAD" * 32)
+    pf(work, "scan", str(backup))
+    pf(work, "plan")
+
+    rows = _by_name(work)
+    assert rows["shot.jpg"]["role"] == "exact_dupe"
+    assert rows["shot.jpg"]["dupe_of"] == rows["sunset_small.jpg"]["id"]
+    assert rows["shot.dng"]["role"] == "keep"
+
+    pf(work, "apply", "--out", str(lib))
+    assert _by_name(work)["shot.jpg"]["status"] == "skipped_dupe"
+    assert not [p for p in _lib_files(lib) if p.suffix.lower() in (".jpg", ".jpeg")]

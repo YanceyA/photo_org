@@ -32,17 +32,38 @@ def cmd_plan(conn, workdir, run_id, log_fh, args, cfg):
     ).fetchall()
     by_id = {r["id"]: dict(r) for r in rows}
 
+    # Manually rejected content (review "skip", evict) is durable for the BYTES, not
+    # just for the row: the rejected row anchors its hash group so a byte-identical twin
+    # in another source folder is never promoted to keeper (= copied back, or re-queued
+    # for review). Anchor rows are read-only here - they are not in by_id, so the
+    # write-back below never touches their status/role/group_id/dupe_of.
+    rejected_by_hash: dict[str, int] = {}
+    for a in conn.execute(
+        "SELECT id, content_hash FROM files WHERE status='skipped_manual' "
+        "AND content_hash IS NOT NULL ORDER BY mtime IS NULL, mtime, id"
+    ):
+        rejected_by_hash.setdefault(a["content_hash"], a["id"])
+
     # ---- 1. exact duplicate groups (identical bytes)
     by_hash = defaultdict(list)
     for r in by_id.values():
         by_hash[r["content_hash"]].append(r)
     exact_dupes = 0
-    for members in by_hash.values():
+    for content_hash, members in by_hash.items():
+        anchor = rejected_by_hash.get(content_hash)
+        if anchor is not None and not any(m["status"] == "copied" for m in members):
+            # no copied keeper, but the user rejected these bytes: everything is a dupe
+            # of the rejected row, so nothing reaches the pair / near-dupe stages
+            gid = next_group()
+            for d in members:
+                d.update(role="exact_dupe", group_id=gid, dupe_of=anchor)
+                exact_dupes += 1
+            continue
         if len(members) == 1:
             members[0]["role"] = members[0]["role"] or "keep"
             continue
         gid = next_group()
-        # keeper preference: already copied > earliest mtime
+        # keeper preference: already copied > (rejected anchor, above) > earliest mtime
         members.sort(key=lambda m: (m["status"] != "copied", m["mtime"] or 0))
         keeper = members[0]
         keeper["role"], keeper["group_id"] = "keep", gid
