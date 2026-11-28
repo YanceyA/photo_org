@@ -422,8 +422,9 @@ def test_move_sources_dry_run_touches_nothing(tmp_path: Path, capsys):
 
 
 def test_plan_after_evict_does_not_promote_the_twin(tmp_path: Path):
-    """Row 2 is a byte-identical twin of evicted row 1. If evict only marked row 1,
-    plan would make row 2 the keeper and the next apply would copy the photo back."""
+    """Row 2 is a byte-identical twin of evicted row 1: evict marks both, and plan leaves
+    both alone. (A twin scanned AFTER the evict is covered in test_planner.py - plan makes
+    it an exact dupe of the evicted row.)"""
     from photoflow.planner import cmd_plan
 
     conn, work, lib, src, dests = _fixture(tmp_path)

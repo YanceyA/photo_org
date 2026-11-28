@@ -35,11 +35,16 @@ Pipeline stages map to CLI subcommands: `scan → plan → review → apply → 
    *flag* for manual review. Only exact content-hash matches are auto-skipped.
 3. **Manual decisions are durable.** `skipped_manual` status survives re-plans;
    regenerating `decisions.csv` carries forward existing decisions by file_id.
+   A rejection covers the *bytes*, not just the row: a byte-identical twin of a
+   `skipped_manual` file (another backup of it, scanned any time later) is planned
+   as `exact_dupe` of the rejected row and skipped by `apply`, never promoted to
+   keeper - unless a copy of those bytes is already in the library.
 4. **`plan` is idempotent and recomputes roles for ALL files every run.** Only
    statuses `copied`, `error`, `skipped_manual` are durable; role/group_id/
    dupe_of are derived state. (This was a real bug in development — see §7.)
 5. **Incremental imports dedupe against already-copied content.** A keeper
-   preference of `already-copied > earliest mtime` keeps the library stable.
+   preference of `already-copied > manually rejected (anchor, never copied) >
+   earliest mtime` keeps the library stable.
 6. **Every file gets an audit record** with action + reason (JSONL per run and
    `actions` table). Date resolution records its source (`exif|filename|folder|
    mtime`) and confidence per file.

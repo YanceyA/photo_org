@@ -166,6 +166,7 @@ def test_twin_of_rejected_file_is_exact_dupe_not_keeper(tmp_path: Path):
     backup = tmp_path / "backup"
     backup.mkdir()
     shutil.copy2(small, backup / "twin.jpg")
+    shutil.copy2(small, backup / "twin2.jpg")
     pf(work, "scan", str(backup))
     pf(work, "plan")
 
@@ -175,10 +176,14 @@ def test_twin_of_rejected_file_is_exact_dupe_not_keeper(tmp_path: Path):
     assert twin["dupe_of"] == rejected["id"]
     assert twin["group_id"] is not None
     assert twin["status"] == "planned"
+    twin2 = rows["twin2.jpg"]  # every twin: same anchor, one shared group
+    assert (twin2["role"], twin2["dupe_of"]) == ("exact_dupe", rejected["id"])
+    assert twin2["group_id"] == twin["group_id"] != rejected["group_id"]
     assert rows["sunset_small.jpg"] == rejected  # the manual decision row is untouched
 
     pf(work, "apply", "--out", str(lib))
     assert _by_name(work)["twin.jpg"]["status"] == "skipped_dupe"
+    assert _by_name(work)["twin2.jpg"]["status"] == "skipped_dupe"
     assert _lib_files(lib) == set()  # the rejected content was not resurrected
 
     # idempotent: another plan/apply round changes nothing
@@ -243,8 +248,9 @@ def test_copied_member_stays_keeper_when_group_also_has_a_rejected_member(tmp_pa
     pf(work, "apply", "--out", str(lib))
     assert _by_name(work)["first.jpg"]["status"] == "copied"
 
-    # no CLI path yields copied + skipped_manual in one hash group (evict takes every twin),
-    # so mark the second copy rejected directly, the way a hand-edited manifest would
+    # copied + skipped_manual in one hash group: what a pre-fix workdir holds (a twin of a
+    # rejected file was promoted and copied) and what evict leaves when one library move
+    # fails. Set up directly - the fixed planner no longer produces it.
     conn = sqlite3.connect(work / "photoflow.db")
     conn.execute("UPDATE files SET status='skipped_manual' WHERE source_path LIKE '%second.jpg'")
     conn.commit()
@@ -297,3 +303,54 @@ def test_rejected_file_twin_never_becomes_a_raw_pair_keeper(tmp_path: Path):
     pf(work, "apply", "--out", str(lib))
     assert _by_name(work)["shot.jpg"]["status"] == "skipped_dupe"
     assert not [p for p in _lib_files(lib) if p.suffix.lower() in (".jpg", ".jpeg")]
+
+
+def test_twin_scanned_after_evict_is_exact_dupe_and_error_row_is_untouched(tmp_path: Path):
+    work, lib = tmp_path / "work", tmp_path / "lib"
+    src = tmp_path / "src"
+    src.mkdir()
+    photo = src / "photo.jpg"
+    _gradient(640, 480, seed=25).save(photo, "JPEG", quality=92)
+    shutil.copy2(photo, src / "broken.jpg")
+    pf(work, "scan", str(src))
+    pf(work, "plan")
+
+    # evict-shaped anchor (derived state cleared, see evict.py) + a durable error twin
+    conn = sqlite3.connect(work / "photoflow.db")
+    conn.execute(
+        "UPDATE files SET status='skipped_manual', dest_path=NULL, role=NULL, group_id=NULL, "
+        "dupe_of=NULL WHERE source_path LIKE '%photo.jpg'"
+    )
+    conn.execute(
+        "UPDATE files SET status='error', error='disk full', role=NULL, group_id=NULL, "
+        "dupe_of=NULL WHERE source_path LIKE '%broken.jpg'"
+    )
+    conn.commit()
+    conn.close()
+    before = _by_name(work)
+
+    # the upgrade path too: this twin sits in the manifest as a pre-fix 'review' row
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    shutil.copy2(photo, backup / "later.jpg")
+    pf(work, "scan", str(backup))
+    conn = sqlite3.connect(work / "photoflow.db")
+    conn.execute(
+        "UPDATE files SET status='review', role='review' WHERE source_path LIKE '%later.jpg'"
+    )
+    conn.commit()
+    conn.close()
+    pf(work, "plan")
+
+    rows = _by_name(work)
+    assert rows["later.jpg"]["role"] == "exact_dupe"
+    assert rows["later.jpg"]["dupe_of"] == before["photo.jpg"]["id"]  # never the error row
+    assert rows["later.jpg"]["status"] == "planned"
+    assert rows["photo.jpg"] == before["photo.jpg"]
+    assert rows["broken.jpg"] == before["broken.jpg"]
+
+    pf(work, "apply", "--out", str(lib))
+    rows = _by_name(work)
+    assert rows["later.jpg"]["status"] == "skipped_dupe"
+    assert rows["broken.jpg"] == before["broken.jpg"]
+    assert _lib_files(lib) == set()

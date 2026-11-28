@@ -3,8 +3,9 @@
 Selection: ``--person NAME`` (files with a face assigned to that person - i.e. after
 ``enrich apply`` baked the name into ``faces.person_id``) and/or ``--file-id N``.
 Expansion: byte-identical twins (same ``content_hash``) and RAW+JPEG / Live Photo pair
-partners (the planner's own key: same folder + same stem) come along, otherwise ``plan``
-would promote a twin to keeper and ``apply`` would copy the photo straight back in.
+partners (the planner's own key: same folder + same stem) come along, so every copy of the
+photo is marked and its source listed/moved. (``plan`` also refuses to promote an exact twin
+of a ``skipped_manual`` row, so a twin scanned later is skipped rather than copied back.)
 Effect: the library file (+ its provenance ``.xmp``) moves to ``workdir/evicted/<rel>``;
 every selected row becomes ``status='skipped_manual'`` (durable - plan/apply/scan all leave
 it alone) with ``dest_path`` cleared; unassigned faces on those files are marked ignored.
@@ -114,8 +115,9 @@ def _pair_partners(conn, row: dict) -> list:
 def expand_selection(conn, selected: dict[int, dict]) -> dict[int, dict]:
     """Add byte-identical twins and pair partners, iterating to a fixpoint.
 
-    Twins: same content_hash, any status. Without this `plan` (which skips
-    skipped_manual rows) picks the twin as keeper and `apply` copies it back.
+    Twins: same content_hash, any status, so every copy is marked skipped_manual and its
+    source listed/moved. (`plan` anchors a hash group on a skipped_manual row too, so a
+    twin scanned after the evict is skipped as an exact dupe, not copied back.)
     Pairs: the planner's own key - same folder, same stem, image+raw or image+video
     (see _pair_partners). The RAW/MOV half never gets faces, so it would otherwise
     be left behind.
