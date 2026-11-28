@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from photoflow.apply import cmd_apply
 from photoflow.config import load_config
+from photoflow.coverage import cmd_verify_coverage
 from photoflow.db import new_run, open_db
 from photoflow.evict import cmd_evict
 from photoflow.planner import cmd_plan
@@ -135,6 +137,42 @@ def main():
     )
     p.add_argument("--dry-run", action="store_true")
 
+    p = sub.add_parser(
+        "verify-coverage",
+        help=(
+            "read-only safety report before deleting a source folder: is every media file's "
+            "content in the library? exit 0 = SAFE, 1 = NOT SAFE, 2 = bad invocation"
+        ),
+    )
+    p.add_argument("folders", nargs="+", metavar="FOLDER", help="folder(s) you intend to delete")
+    p.add_argument(
+        "--out",
+        help="library root to check files under; dest paths recorded under another root "
+        "(e.g. the library drive letter changed) are re-rooted here",
+    )
+    p.add_argument(
+        "--rehash",
+        action="store_true",
+        help="hash every file now instead of trusting manifest rows with unchanged size+mtime",
+    )
+    p.add_argument(
+        "--deep",
+        action="store_true",
+        help="also hash RAW/video library copies and compare them with the source bytes",
+    )
+    p.add_argument(
+        "--rejected-ok",
+        action="store_true",
+        help="do not let files you skipped in review / evicted block the verdict",
+    )
+    p.add_argument(
+        "--skip-excluded-dirs",
+        action="store_true",
+        help="ignore folders scan never descends into (Cache, Trash, *.lrdata, ...)",
+    )
+    p.add_argument("--json", action="store_true", help="machine-readable report on stdout")
+    p.add_argument("--report", metavar="FILE", help="also write the full per-file JSON here")
+
     sub.add_parser("status", help="manifest summary")
 
     # enrich: faces + content tags written into the organized library as portable XMP
@@ -175,10 +213,13 @@ def main():
             "prune-sidecars": cmd_prune_sidecars,
             "evict": cmd_evict,
             "status": cmd_status,
+            "verify-coverage": cmd_verify_coverage,
         }[args.cmd]
 
     run_id = new_run(conn, label, vars(args) | {"workdir": str(workdir)})
     logs = workdir / "logs"
     logs.mkdir(exist_ok=True)
     with open(logs / f"run_{run_id:04d}_{label}.jsonl", "a", encoding="utf-8") as log_fh:
-        command_fn(conn, workdir, run_id, log_fh, args, cfg)
+        rc = command_fn(conn, workdir, run_id, log_fh, args, cfg)
+    if rc:  # only verify-coverage returns one: 1 = NOT SAFE, 2 = bad invocation
+        sys.exit(rc)

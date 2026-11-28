@@ -432,6 +432,57 @@ photoflow evict --out "D:/Photos-Organized" --person "Some Person" --move-source
   the person that was never copied can still arrive via a later `apply` decision.
 - Immich: rescan the external library afterwards.
 
+## Before deleting a source folder: verify-coverage
+
+`verify-coverage` answers one question, read-only: **does every media file under this
+folder have its exact bytes in the organized library?** It never deletes or moves
+anything; it tells you (or an agent acting for you) whether deleting would lose a photo.
+
+```
+photoflow verify-coverage "H:/Old Backup" --out "D:/Photos-Organized"
+photoflow verify-coverage "H:/Old Backup" --out "D:/Photos-Organized" --json      # for scripts/agents
+photoflow verify-coverage "H:/A" "H:/B" --out "D:/Photos-Organized" --report cov.json
+```
+
+Exit code **0 = SAFE**, **1 = NOT SAFE**, **2 = bad invocation** (no verdict printed).
+An agent must treat anything other than exit 0 as "do not delete", and should run it
+immediately before each deletion - the report is a snapshot of the disk at that moment.
+
+How each media file (image / RAW / video) is judged:
+
+- Its bytes are identified from the manifest when the path is in the manifest with
+  unchanged size and mtime (the rule `scan` uses to skip a file); otherwise the file is
+  hashed now, so copies that were moved, renamed or never scanned are still recognised
+  by content. `--rehash` hashes everything.
+- **covered** - a manifest row with those bytes is `copied` *and* its library file is on
+  disk and non-empty. With `--out DIR`, dest paths recorded under a different root (the
+  library moved or its drive letter changed) are re-rooted under `DIR`; without `--out`
+  the recorded paths are checked as they are.
+- **library_missing** / **library_mismatch** - the manifest says copied but the library
+  file is gone or empty, or (`--deep`) a RAW/video library copy does not hash to the
+  source bytes. `--deep` cannot compare JPEG/HEIC/PNG/TIFF copies: provenance XMP is
+  embedded in them, so their bytes legitimately differ.
+- **rejected** - not in the library because you skipped it in review or evicted it.
+  Blocks the verdict unless you pass `--rejected-ok` (deleting then removes it for good).
+- **pending** - in the manifest but never copied (planned, held for review, error).
+- **unknown** - bytes the manifest has never seen. `scan` the folder first.
+- **unreadable** - could not be read; always blocks.
+
+What the verdict does **not** cover - the report lists these separately:
+
+- Sidecars and non-media files (catalogs, PSDs, PDFs, zips). photoflow never copies
+  them. Catalog/edit files (`.cocatalogdb`, `.cos`, `.lrcat`, `.psd`) and archives are
+  named explicitly: edits and ratings live only there, and archives are not opened.
+- How many copies remain. `last_source_copy` counts files with no other manifest-known
+  source copy outside the verified folders - after deleting, the library and its
+  backups hold the only copy. Folders verified together count as deleted together.
+- Media inside folders `scan` skips (caches, previews, trash) is checked like any other
+  file and usually shows as unknown; `--skip-excluded-dirs` ignores those folders.
+
+`--json` prints the report (every not-covered file listed) on stdout with progress on
+stderr; `--report FILE` also writes the full per-file list. The only thing written to
+the workdir is the usual run/audit record.
+
 ## Safety model
 
 - Sources: read-only by design; nothing in the code writes to source paths
