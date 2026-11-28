@@ -444,9 +444,11 @@ photoflow verify-coverage "H:/Old Backup" --out "D:/Photos-Organized" --json    
 photoflow verify-coverage "H:/A" "H:/B" --out "D:/Photos-Organized" --report cov.json
 ```
 
-Exit code **0 = SAFE**, **1 = NOT SAFE**, **2 = bad invocation** (no verdict printed).
-An agent must treat anything other than exit 0 as "do not delete", and should run it
-immediately before each deletion - the report is a snapshot of the disk at that moment.
+Exit code **0 = SAFE**; anything else means **do not delete on this report**:
+**1 = NOT SAFE**, **2 = bad invocation** (missing folder, or FOLDER and `--out` overlap;
+no verdict printed), **3 = NO MEDIA** (no media file found, so nothing was verified).
+An agent should run it immediately before each deletion - the report is a snapshot of
+the disk at that moment - and delete exactly the folder path the report prints.
 
 How each media file (image / RAW / video) is judged:
 
@@ -455,23 +457,31 @@ How each media file (image / RAW / video) is judged:
   hashed now, so copies that were moved, renamed or never scanned are still recognised
   by content. `--rehash` hashes everything.
 - **covered** - a manifest row with those bytes is `copied` *and* its library file is on
-  disk and non-empty. With `--out DIR`, dest paths recorded under a different root (the
+  disk with a plausible size (equal to the source for RAW/video; at least half of it
+  for JPEG/HEIC/PNG/TIFF, whose embedded XMP makes the bytes differ) *and* that library file is outside the folders being verified. With `--out DIR`, dest paths recorded under a different root (the
   library moved or its drive letter changed) are re-rooted under `DIR`; without `--out`
   the recorded paths are checked as they are.
 - **library_missing** / **library_mismatch** - the manifest says copied but the library
-  file is gone or empty, or (`--deep`) a RAW/video library copy does not hash to the
-  source bytes. `--deep` cannot compare JPEG/HEIC/PNG/TIFF copies: provenance XMP is
+  file is gone or empty, has the wrong size, or (`--deep`) a RAW/video library copy does
+  not hash to the source bytes. Without `--deep` the library copy is checked by presence
+  and size only, not re-read. `--deep` cannot compare JPEG/HEIC/PNG/TIFF copies: provenance XMP is
   embedded in them, so their bytes legitimately differ.
 - **rejected** - not in the library because you skipped it in review or evicted it.
   Blocks the verdict unless you pass `--rejected-ok` (deleting then removes it for good).
 - **pending** - in the manifest but never copied (planned, held for review, error).
+- **library_inside_folder** - the only library copy sits inside a folder you are
+  verifying (you pointed it at the library, or at a parent of it): it would be deleted
+  too, so it does not count.
 - **unknown** - bytes the manifest has never seen. `scan` the folder first.
+- **unsupported_media** - a photo/video format photoflow does not ingest (`.mkv`,
+  `.webm`, `.avif`, `.hif`, ...). It can never be in the library, so it blocks.
 - **unreadable** - could not be read; always blocks.
 
 What the verdict does **not** cover - the report lists these separately:
 
-- Sidecars and non-media files (catalogs, PSDs, PDFs, zips). photoflow never copies
-  them. Catalog/edit files (`.cocatalogdb`, `.cos`, `.lrcat`, `.psd`) and archives are
+- Sidecars and non-media files (catalogs, PSDs, PDFs, zips, anything with an extension
+  photoflow does not recognise). photoflow never copies them, and the SAFE line says
+  how many were left out. Catalog/edit files (`.cocatalogdb`, `.cos`, `.lrcat`, `.psd`) and archives are
   named explicitly: edits and ratings live only there, and archives are not opened.
 - How many copies remain. `last_source_copy` counts files with no other manifest-known
   source copy outside the verified folders - after deleting, the library and its

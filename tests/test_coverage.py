@@ -395,9 +395,11 @@ def test_cli_json_output_and_exit_code(tmp_path: Path):
         "covered": 1,
         "library_missing": 0,
         "library_mismatch": 0,
+        "library_inside_folder": 0,
         "rejected": 0,
         "pending": 0,
         "unknown": 1,
+        "unsupported_media": 0,
         "unreadable": 0,
         "unknown_in_excluded_dirs": 0,
     }
@@ -407,3 +409,205 @@ def test_cli_json_output_and_exit_code(tmp_path: Path):
     assert proc.returncode == 0
     assert "VERDICT: SAFE" in proc.stdout
     assert len(q(work, "SELECT id FROM files")) == 1
+
+
+# ---- false-SAFE regressions (code review) -----------------------------------------
+
+
+def _raw_in_library(conn, lib: Path, src: Path) -> Path:
+    """A RAW whose library copy is byte-identical to the source, as apply leaves it."""
+    dest = _put(lib / "2020" / "01" / f"20200101_{src.stem}_abcd1234{src.suffix}", src.read_bytes())
+    _row(conn, src, "copied", dest, kind="raw")
+    return dest
+
+
+def test_library_copy_inside_the_verified_folder_does_not_cover_itself(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    src = _put(tmp_path / "gone_source" / "shot.arw", b"raw-bytes")
+    _raw_in_library(conn, lib, src)
+    src.unlink()  # the library now holds the only copy
+
+    for target, kw in (
+        (lib / "2020" / "01", {}),
+        (lib, {"out_root": lib, "deep": True, "rehash": True}),
+        (tmp_path, {"out_root": lib, "deep": True}),
+    ):
+        rep = _analyze(conn, target, **kw)
+        assert rep["verdict"] == "NOT_SAFE", target
+        assert rep["media"]["library_inside_folder"] == 1
+        assert rep["media"]["covered"] == 0
+
+
+def test_command_refuses_when_out_and_folder_overlap(tmp_path: Path, capsys):
+    conn, work, lib, folder = _env(tmp_path)
+    _raw_in_library(conn, lib, _put(folder / "shot.arw", b"raw"))
+
+    assert _run(conn, work, Args([lib], out=str(lib))) == 2
+    assert _run(conn, work, Args([lib / "2020"], out=str(lib))) == 2
+    assert _run(conn, work, Args([tmp_path], out=str(lib))) == 2
+    out = capsys.readouterr()
+    assert "VERDICT" not in out.out
+    assert "overlap" in out.err
+
+
+def test_media_with_an_extension_photoflow_does_not_handle_blocks(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    _copied(conn, _put(folder / "a.jpg", b"a"), lib)
+    for name in ("clip.mkv", "pic.avif", "sony.HIF", "clip.webm", "pano.insv"):
+        _put(folder / name, name.encode())
+
+    rep = _analyze(conn, folder)
+
+    assert rep["verdict"] == "NOT_SAFE"
+    assert rep["media"]["unsupported_media"] == 5
+    assert rep["other_files"]["non_media"] == 0
+
+
+def test_folder_with_no_media_is_never_called_safe(tmp_path: Path, capsys):
+    conn, work, lib, folder = _env(tmp_path)
+
+    rep = _analyze(conn, folder)  # empty
+    assert (rep["verdict"], rep["safe"]) == ("NO_MEDIA", False)
+
+    _put(folder / "notes.pdf", b"pdf")
+    _put(folder / "no_extension", b"who knows")
+    rep = _analyze(conn, folder)
+    assert (rep["verdict"], rep["safe"]) == ("NO_MEDIA", False)
+
+    assert _run(conn, work, Args([folder])) == 3
+    out = capsys.readouterr().out
+    assert "VERDICT: NO MEDIA" in out
+    assert "SAFE" not in out.replace("NOT SAFE", "")
+
+
+def test_safe_verdict_line_says_when_non_media_files_are_left_out(tmp_path: Path, capsys):
+    conn, work, lib, folder = _env(tmp_path)
+    _copied(conn, _put(folder / "a.jpg", b"a"), lib)
+    _put(folder / "Catalog.cocatalogdb", b"edits")
+
+    assert _run(conn, work, Args([folder])) == 0
+    verdict = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("VERDICT")][0]
+    assert verdict.startswith("VERDICT: SAFE")
+    assert "1 non-media" in verdict
+
+
+def test_deep_comparability_follows_the_library_copy_not_the_source_name(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    raw = _put(folder / "b.arw", b"identical-bytes")
+    dest = _raw_in_library(conn, lib, raw)
+    _put(folder / "a.jpg", b"identical-bytes")  # same bytes under an embeddable extension
+    dest.write_bytes(b"identical-byteZ")  # corrupted, same size
+
+    rep = _analyze(conn, folder, deep=True)
+
+    assert rep["verdict"] == "NOT_SAFE"
+    assert rep["media"]["library_mismatch"] == 2
+    assert rep["library"]["deep_not_comparable"] == 0
+
+
+def test_library_copy_of_the_wrong_size_is_not_coverage(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    raw = _put(folder / "shot.arw", b"raw-sensor-data")
+    dest = _raw_in_library(conn, lib, raw)
+    dest.write_bytes(b"raw-sens")  # truncated RAW copy
+    jpg = _put(folder / "pic.jpg", b"jpeg-image-data")
+    jdest = _copied(conn, jpg, lib)
+    jdest.write_bytes(b"jpe")  # exiftool rewrites shrink a little, never to a fraction
+
+    rep = _analyze(conn, folder)
+
+    assert rep["verdict"] == "NOT_SAFE"
+    assert rep["media"]["library_mismatch"] == 2
+
+
+def test_ambiguous_manifest_path_is_hashed_instead_of_trusted(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    src = _put(folder / "IMG.jpg", b"real-bytes")
+    _row(conn, src, "planned")
+    covered = _put(tmp_path / "x" / "other.jpg", b"else-bytes")
+    _copied(conn, covered, lib)
+    # a stale row for the same path in another letter case, claiming the copied hash
+    stale = str(src.with_name("img.JPG"))
+    if os.path.normcase(stale) != os.path.normcase(str(src)):
+        return  # case-sensitive filesystem: the two paths are different files
+    _row(conn, src, "skipped_dupe", source_path=stale, content_hash=content_hash(covered))
+
+    rep = _analyze(conn, folder)
+
+    assert rep["identified"] == {"manifest": 0, "hashed": 1}
+    assert rep["verdict"] == "NOT_SAFE"
+
+
+def test_unreadable_file_blocks(tmp_path: Path, monkeypatch):
+    from photoflow import coverage
+
+    conn, work, lib, folder = _env(tmp_path)
+    _copied(conn, _put(folder / "a.jpg", b"a"), lib)
+    _put(folder / "locked.jpg", b"locked")
+
+    def boom(path):
+        raise PermissionError(f"locked: {path}")
+
+    monkeypatch.setattr(coverage, "content_hash", boom)
+    rep = _analyze(conn, folder)
+
+    assert rep["verdict"] == "NOT_SAFE"
+    assert rep["media"]["unreadable"] == 1
+
+
+def test_report_file_is_refused_inside_a_verified_folder_or_the_library(tmp_path: Path, capsys):
+    conn, work, lib, folder = _env(tmp_path)
+    _copied(conn, _put(folder / "a.jpg", b"a"), lib)
+
+    assert _run(conn, work, Args([folder], report=str(folder / "r.json"))) == 2
+    assert _run(conn, work, Args([folder], out=str(lib), report=str(lib / "r.json"))) == 2
+    assert not (folder / "r.json").exists() and not (lib / "r.json").exists()
+    assert "VERDICT" not in capsys.readouterr().out
+
+
+def test_library_is_never_modified(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    _copied(conn, _put(folder / "a.jpg", b"a"), lib)
+    _raw_in_library(conn, lib, _put(folder / "b.arw", b"raw"))
+    before = {p: (p.stat().st_size, p.stat().st_mtime) for p in lib.rglob("*")}
+
+    _run(conn, work, Args([folder], out=str(lib), deep=True, rehash=True))
+
+    assert {p: (p.stat().st_size, p.stat().st_mtime) for p in lib.rglob("*")} == before
+
+
+def test_cli_survives_unprintable_names_and_reports_exit_2_and_3(tmp_path: Path):
+    conn, work, lib, folder = _env(tmp_path)
+    _put(folder / "фото☃.jpg", b"unknown")
+    conn.close()
+
+    def cli(*args):
+        return subprocess.run(
+            [sys.executable, "-m", "photoflow", "--workdir", str(work), "verify-coverage", *args],
+            capture_output=True,
+            encoding="cp1252",  # a legacy console codepage that cannot print the name
+            errors="replace",
+            env=os.environ | {"PYTHONIOENCODING": "cp1252"},
+        )
+
+    proc = cli(str(folder))
+    assert proc.returncode == 1
+    assert "VERDICT: NOT SAFE" in proc.stdout
+    assert "Traceback" not in proc.stderr
+    assert len(q(work, "SELECT id FROM actions WHERE action='verify_coverage'")) == 1
+
+    assert cli(str(tmp_path / "missing")).returncode == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert cli(str(empty)).returncode == 3
+
+
+def test_embedded_copy_slightly_smaller_than_its_source_is_still_covered(tmp_path: Path):
+    """exiftool's rewrite drops padding: real JPEG/TIFF library copies are up to ~10 KB
+    smaller than their sources. That is not corruption."""
+    conn, work, lib, folder = _env(tmp_path)
+    src = _put(folder / "padded.jpg", b"j" * 1000)
+    dest = _copied(conn, src, lib)
+    dest.write_bytes(b"j" * 900)
+
+    assert _analyze(conn, folder)["verdict"] == "SAFE"

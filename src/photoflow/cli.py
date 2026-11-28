@@ -141,7 +141,8 @@ def main():
         "verify-coverage",
         help=(
             "read-only safety report before deleting a source folder: is every media file's "
-            "content in the library? exit 0 = SAFE, 1 = NOT SAFE, 2 = bad invocation"
+            "content in the library? exit 0 = SAFE; anything else = do not delete "
+            "(1 NOT SAFE, 2 bad invocation, 3 no media found)"
         ),
     )
     p.add_argument("folders", nargs="+", metavar="FOLDER", help="folder(s) you intend to delete")
@@ -221,5 +222,5 @@ def main():
     logs.mkdir(exist_ok=True)
     with open(logs / f"run_{run_id:04d}_{label}.jsonl", "a", encoding="utf-8") as log_fh:
         rc = command_fn(conn, workdir, run_id, log_fh, args, cfg)
-    if rc:  # only verify-coverage returns one: 1 = NOT SAFE, 2 = bad invocation
+    if rc:  # only verify-coverage returns one (see coverage.EXIT_CODES; 2 = bad invocation)
         sys.exit(rc)
